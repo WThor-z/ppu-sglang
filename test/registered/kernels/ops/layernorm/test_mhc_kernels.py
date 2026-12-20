@@ -137,8 +137,9 @@ def test_mhc_fused_post_pre_matches_unfused(
     torch.testing.assert_close(residual_out, residual_ref, atol=0, rtol=0)
     torch.testing.assert_close(post_out, post_ref, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(comb_out, comb_ref, atol=1e-3, rtol=1e-3)
-    layer_atol = 2e-2 if use_norm else 2e-3
-    layer_rtol = 2e-2 if use_norm else 2e-3
+    # The unfused path rounds once to BF16 before the norm; allow its one-ULP step.
+    layer_atol = 2e-2 if use_norm else 1 / 128
+    layer_rtol = 2e-2 if use_norm else 1 / 128
     torch.testing.assert_close(layer_out, layer_ref, atol=layer_atol, rtol=layer_rtol)
 
 
