@@ -89,7 +89,7 @@ def _kernel_signature_names(kernel) -> tuple:
 
 
 def _doc_has_keyword(doc: str, name: str) -> bool:
-    return re.search(r"\b" + re.escape(name) + r"\b\s*[:=,]?", doc) is not None
+    return re.search(r"\b" + re.escape(name) + r"\b\s*[:=,]", doc) is not None
 
 
 @functools.cache

@@ -483,6 +483,9 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
             DocKernel.__doc__ = "mega_mhc(..., y_fp8: Optional[Tensor])"
             self._use_kernel(DocKernel())
             self.assertEqual(self.ns["mega_mhc_capabilities"](), (False, False))
+            DocKernel.__doc__ = "y_token_sf is not supported in this build"
+            self._use_kernel(DocKernel())
+            self.assertEqual(self.ns["mega_mhc_capabilities"](), (False, False))
 
     def test_three_outputs_forwarded_and_old_wheel_declines(self):
         with self.env.override(True):
