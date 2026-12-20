@@ -881,16 +881,50 @@ def _sail_simulated_bonus_from_target_predict_kernel(
     tl.store(bonus_out_ptr + row, token.to(tl.int64), mask=mask)
 
 
+@triton.jit
+def _sail_simulated_bonus_from_logits_kernel(
+    logits_ptr,
+    target_predict_ptr,
+    correct_len_scalar_ptr,
+    correct_len_out_ptr,
+    bonus_out_ptr,
+    rows_per_request,
+    vocab,
+    row_stride,
+    BLOCK_V: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    correct = tl.load(correct_len_scalar_ptr).to(tl.int64)
+    tl.store(correct_len_out_ptr + row, correct.to(tl.int32))
+    base_row = row * rows_per_request + correct
+    base = logits_ptr + base_row * row_stride
+    first_nan = vocab
+    for v0 in range(0, vocab, BLOCK_V):
+        cols = v0 + tl.arange(0, BLOCK_V)
+        mask = cols < vocab
+        vals = tl.load(base + cols, mask=mask, other=0.0).to(tl.float32)
+        is_nan = (vals != vals) & mask
+        block_first = tl.min(tl.where(is_nan, cols, vocab), axis=0)
+        first_nan = tl.minimum(first_nan, block_first)
+    token = tl.load(target_predict_ptr + row * rows_per_request + correct).to(tl.int64)
+    bonus = tl.where(first_nan < vocab, first_nan.to(tl.int64), token)
+    tl.store(bonus_out_ptr + row, bonus)
+
+
 def simulated_bonus_from_target_predict(
     *,
     target_predict: torch.Tensor,
     simulated_correct_len: torch.Tensor,
     bs: int,
+    target_logits: Optional[torch.Tensor] = None,
+    rows_per_request: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """correct_len [bs] int32 and the bonus id at that column, from target_predict.
 
     ``target_predict`` is the [bs * T] argmax ids already computed by AcceptGreedy;
     this replaces re-gathering the full [bs, vocab] rows and running torch.argmax.
+    When ``target_logits`` is supplied, the original torch.argmax NaN semantics
+    are preserved: the first NaN in a selected row wins over the recycled id.
     """
     target_predict = target_predict.reshape(-1)
     T = target_predict.numel() // bs
@@ -898,6 +932,26 @@ def simulated_bonus_from_target_predict(
     device = target_predict.device
     correct_len = torch.empty(bs, dtype=torch.int32, device=device)
     bonus = torch.empty(bs, dtype=torch.int64, device=device)
+    if target_logits is not None:
+        if rows_per_request is None:
+            rows_per_request = T
+        assert rows_per_request == T
+        assert target_logits.ndim == 2 and target_logits.shape[0] == bs * T
+        if target_logits.stride(1) != 1:
+            target_logits = target_logits.contiguous()
+        _sail_simulated_bonus_from_logits_kernel[(bs,)](
+            target_logits,
+            target_predict.contiguous(),
+            simulated_correct_len.contiguous(),
+            correct_len,
+            bonus,
+            rows_per_request,
+            target_logits.shape[1],
+            target_logits.stride(0),
+            BLOCK_V=1024,
+            num_warps=4,
+        )
+        return correct_len, bonus
     BLOCK = triton.next_power_of_2(max(bs, 1))
     _sail_simulated_bonus_from_target_predict_kernel[(1,)](
         target_predict.contiguous(),

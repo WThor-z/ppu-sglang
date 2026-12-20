@@ -29,15 +29,19 @@ def load_symbol(path, name, namespace, *, stop_after=None):
         node.decorator_list = []
         if stop_after is not None:
             # Isolate metadata construction without unrelated compressor initialization.
-            stop = next(
-                i
-                for i, stmt in enumerate(node.body)
-                if isinstance(stmt, ast.Assign)
-                and any(
-                    isinstance(target, ast.Name) and target.id == stop_after
-                    for target in stmt.targets
-                )
-            )
+            def _assigns_target(stmt):
+                if isinstance(stmt, ast.Assign):
+                    return any(
+                        isinstance(target, ast.Name) and target.id == stop_after
+                        for target in stmt.targets
+                    )
+                if isinstance(stmt, ast.If):
+                    return any(_assigns_target(s) for s in stmt.body) or any(
+                        _assigns_target(s) for s in stmt.orelse
+                    )
+                return False
+
+            stop = max(i for i, stmt in enumerate(node.body) if _assigns_target(stmt))
             node.body = node.body[: stop + 1] + [
                 ast.Return(value=ast.Name(id=stop_after, ctx=ast.Load()))
             ]
@@ -967,6 +971,198 @@ class TestIndexerAPI(unittest.TestCase):
         self.assertEqual(ordinary.q_fp8_shape[-1], 128)
         self.assertEqual(ordinary.q_dtype, torch.int8)
         self.assertIsNone(ordinary.request_indices)
+
+
+def _ref_uniform_verify_layout(
+    seq_lens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    qo_len: int,
+    draft_tokens: int,
+    num_tokens: int,
+    total_rows: int,
+):
+    bs = seq_lens.numel()
+    device = seq_lens.device
+    seq_ext = seq_lens + draft_tokens
+    seq_casual = (
+        seq_ext[:, None]
+        + torch.arange(-qo_len + 1, 1, dtype=torch.int32, device=device)
+    ).flatten()
+    idx_to_req = torch.arange(bs, dtype=torch.int32, device=device).repeat_interleave(
+        qo_len
+    )
+    req_rep = req_pool_indices[idx_to_req]
+    pad = total_rows - num_tokens
+    if pad:
+        seq_casual = torch.nn.functional.pad(seq_casual, (0, pad), value=1)
+        req_rep = torch.cat((req_rep, req_rep[-1:].expand(pad)))
+    row_ids = torch.arange(total_rows, device=device)
+    idx_req = torch.where(row_ids < num_tokens, req_rep, -row_ids - 1).to(torch.int32)
+    return seq_ext, seq_casual, req_rep, idx_req
+
+
+def _ref_prepare_indexer_rows(lens, req):
+    req_i32 = req.to(torch.int32).contiguous()
+    masked = lens.to(torch.int32).masked_fill(req_i32 < 0, 0)
+    dummy = torch.arange(
+        -1, -lens.numel() - 1, -1, dtype=torch.int32, device=lens.device
+    )
+    sched = torch.where(masked == 0, dummy, req_i32)
+    return masked.to(torch.int32), req_i32, sched
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestSailVerifyMeta(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from sglang.kernels.ops.attention.dsv4 import sail_verify_meta
+
+        cls.meta = sail_verify_meta
+
+    def test_uniform_verify_layout_parity_padding_and_graph_replay(self):
+        device = torch.device("cuda")
+        torch.manual_seed(999)
+        bs, qo_len = 11, 4
+        num_tokens = bs * qo_len
+        total_rows = num_tokens + 7
+        for seq_dtype, req_dtype in (
+            (torch.int64, torch.int64),
+            (torch.int64, torch.int32),
+            (torch.int32, torch.int64),
+            (torch.int32, torch.int32),
+        ):
+            with self.subTest(seq=seq_dtype, req=req_dtype):
+                seq_backing = torch.randint(
+                    1, 131072, (bs, 2), device=device, dtype=seq_dtype
+                )
+                req_backing = torch.randint(
+                    0, 1000, (bs, 2), device=device, dtype=req_dtype
+                )
+                seq_lens = seq_backing[:, 0]
+                req = req_backing[:, 1]
+                self.assertFalse(seq_lens.is_contiguous())
+                self.assertFalse(req.is_contiguous())
+                got = self.meta.sail_uniform_verify_layout(
+                    seq_lens=seq_lens,
+                    req_pool_indices=req,
+                    qo_len=qo_len,
+                    draft_tokens=qo_len,
+                    num_tokens=num_tokens,
+                    total_rows=total_rows,
+                )
+                ref = _ref_uniform_verify_layout(
+                    seq_lens, req, qo_len, qo_len, num_tokens, total_rows
+                )
+                for g, r in zip(got, ref):
+                    self.assertEqual(g.dtype, r.dtype)
+                    self.assertTrue(torch.equal(g, r))
+
+        seq_static = torch.randint(1, 1000, (bs,), device=device, dtype=torch.int64)
+        req_static = torch.randint(0, 1000, (bs,), device=device, dtype=torch.int32)
+        args = dict(
+            seq_lens=seq_static,
+            req_pool_indices=req_static,
+            qo_len=qo_len,
+            draft_tokens=qo_len,
+            num_tokens=num_tokens,
+            total_rows=total_rows,
+        )
+        self.meta.sail_uniform_verify_layout(**args)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out = self.meta.sail_uniform_verify_layout(**args)
+        seq_static.copy_(torch.randint(1000, 2000, (bs,), device=device))
+        req_static.copy_(
+            torch.randint(1000, 2000, (bs,), device=device, dtype=torch.int32)
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = self.meta.sail_uniform_verify_layout(**args)
+        for g, e in zip(static_out, eager):
+            self.assertTrue(torch.equal(g, e))
+
+    def test_prepare_indexer_rows_parity_zero_negative_and_graph_replay(self):
+        device = torch.device("cuda")
+        torch.manual_seed(1001)
+        rows = 37
+        for lens_dtype in (torch.int32, torch.int64):
+            for req_dtype in (torch.int32, torch.int64):
+                with self.subTest(lens=lens_dtype, req=req_dtype):
+                    lens_backing = torch.randint(
+                        0, 100, (rows, 2), device=device, dtype=lens_dtype
+                    )
+                    req_backing = torch.randint(
+                        -5, 32, (rows, 2), device=device, dtype=req_dtype
+                    )
+                    lens = lens_backing[:, 0]
+                    req = req_backing[:, 1]
+                    lens[0] = 0
+                    req[1] = -4
+                    self.assertFalse(lens.is_contiguous())
+                    self.assertFalse(req.is_contiguous())
+                    got = self.meta.sail_prepare_indexer_rows(
+                        compressed_seq_lens=lens, request_indices=req
+                    )
+                    ref = _ref_prepare_indexer_rows(lens, req)
+                    for g, r in zip(got, ref):
+                        self.assertEqual(g.dtype, r.dtype)
+                        self.assertTrue(torch.equal(g, r))
+
+        lens_static = torch.randint(0, 100, (rows,), device=device, dtype=torch.int32)
+        req_static = torch.randint(-3, 32, (rows,), device=device, dtype=torch.int32)
+        lens_static[0] = 0
+        self.meta.sail_prepare_indexer_rows(
+            compressed_seq_lens=lens_static, request_indices=req_static
+        )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out = self.meta.sail_prepare_indexer_rows(
+                compressed_seq_lens=lens_static, request_indices=req_static
+            )
+        lens_static.copy_(
+            torch.randint(1, 200, (rows,), device=device, dtype=torch.int32)
+        )
+        req_static.copy_(
+            torch.randint(-3, 64, (rows,), device=device, dtype=torch.int32)
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = self.meta.sail_prepare_indexer_rows(
+            compressed_seq_lens=lens_static, request_indices=req_static
+        )
+        for g, e in zip(static_out, eager):
+            self.assertTrue(torch.equal(g, e))
+
+    def test_repeat_indices_parity_noncontiguous_and_graph_replay(self):
+        device = torch.device("cuda")
+        torch.manual_seed(1002)
+        for req_dtype in (torch.int32, torch.int64):
+            with self.subTest(req=req_dtype):
+                backing = torch.randint(0, 500, (13, 2), device=device, dtype=req_dtype)
+                req = backing[:, 1]
+                self.assertFalse(req.is_contiguous())
+                got = self.meta.sail_repeat_indices(req, 4, num_tokens=13 * 4)
+                ref = torch.repeat_interleave(req.to(torch.int64), 4)
+                self.assertEqual(got.dtype, torch.int64)
+                self.assertTrue(torch.equal(got, ref))
+                with self.assertRaisesRegex(ValueError, "expects num_tokens"):
+                    self.meta.sail_repeat_indices(req, 4, num_tokens=13 * 4 + 1)
+
+        req_static = torch.randint(0, 500, (13,), device=device, dtype=torch.int32)
+        self.meta.sail_repeat_indices(req_static, 4)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out = self.meta.sail_repeat_indices(req_static, 4)
+        req_static.copy_(
+            torch.randint(500, 1000, (13,), device=device, dtype=torch.int32)
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = self.meta.sail_repeat_indices(req_static, 4)
+        self.assertTrue(torch.equal(static_out, eager))
 
 
 @unittest.skipUnless(

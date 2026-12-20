@@ -532,6 +532,174 @@ def _case_softmax_temp(tc):
     torch.testing.assert_close(got2, ref2, rtol=1e-5, atol=1e-7)
 
 
+def _case_simulated_bonus(tc):
+    from unittest import mock
+
+    from sglang.kernels.ops.sampling import argmax as sampling_argmax
+    from sglang.kernels.ops.speculative.dspark import dspark_accept
+    from sglang.srt.speculative.dspark_components import dspark_verify
+
+    torch.manual_seed(1234)
+    for bs, rows_per_request, vocab in ((7, 4, 1000), (17, 5, 32768)):
+        logits = torch.randn(
+            bs * rows_per_request, vocab, device=DEVICE, dtype=torch.bfloat16
+        )
+        logits[0].fill_(-1.0)
+        logits[0, 17] = 5.0
+        logits[0, 999 % vocab] = 5.0
+        for correct in (0, rows_per_request - 1):
+            sim_len = torch.tensor([correct], dtype=torch.int64, device=DEVICE)
+            target_predict = sampling_argmax(logits)
+            got_len, got_bonus = dspark_accept.simulated_bonus_from_target_predict(
+                target_predict=target_predict,
+                simulated_correct_len=sim_len,
+                bs=bs,
+            )
+            exp_len = sim_len.repeat(bs).to(torch.int32)
+            exp_rows = torch.arange(bs, device=DEVICE) * rows_per_request + correct
+            exp_bonus = logits.index_select(0, exp_rows).argmax(-1).to(torch.int64)
+            tc.assertTrue(torch.equal(got_len, exp_len))
+            tc.assertTrue(torch.equal(got_bonus, exp_bonus))
+
+            # NaN rows: original torch.argmax selects the first NaN, while the
+            # recycled sampling_argmax ids ignore NaNs.
+            logits_nan = logits.clone()
+            if correct == 0:
+                logits_nan[exp_rows[0], 0] = float("nan")
+                logits_nan[exp_rows[2], 19] = float("nan")
+                logits_nan[exp_rows[2], 3] = float("nan")
+            else:
+                logits_nan[exp_rows[1], 5] = float("nan")
+            target_predict_nan = sampling_argmax(logits_nan)
+            got_len, got_bonus = dspark_accept.simulated_bonus_from_target_predict(
+                target_predict=target_predict_nan,
+                simulated_correct_len=sim_len,
+                bs=bs,
+                target_logits=logits_nan,
+                rows_per_request=rows_per_request,
+            )
+            exp_bonus_nan = (
+                logits_nan.index_select(0, exp_rows).argmax(-1).to(torch.int64)
+            )
+            tc.assertTrue(torch.equal(got_len, exp_len))
+            tc.assertTrue(torch.equal(got_bonus, exp_bonus_nan))
+
+    # Changed-input graph replay for both the recycled and NaN-aware paths.
+    bs, rows_per_request, vocab = 5, 4, 1000
+    logits_static = torch.randn(
+        bs * rows_per_request, vocab, device=DEVICE, dtype=torch.bfloat16
+    )
+    pred_static = sampling_argmax(logits_static)
+    cl_static = torch.tensor([rows_per_request - 1], dtype=torch.int64, device=DEVICE)
+    dspark_accept.simulated_bonus_from_target_predict(
+        target_predict=pred_static,
+        simulated_correct_len=cl_static,
+        bs=bs,
+    )
+    dspark_accept.simulated_bonus_from_target_predict(
+        target_predict=pred_static,
+        simulated_correct_len=cl_static,
+        bs=bs,
+        target_logits=logits_static,
+        rows_per_request=rows_per_request,
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_len, graph_bonus = dspark_accept.simulated_bonus_from_target_predict(
+            target_predict=pred_static,
+            simulated_correct_len=cl_static,
+            bs=bs,
+            target_logits=logits_static,
+            rows_per_request=rows_per_request,
+        )
+    for seed in (7, 11):
+        torch.manual_seed(seed)
+        new_logits = torch.randn(
+            bs * rows_per_request, vocab, device=DEVICE, dtype=torch.bfloat16
+        )
+        new_logits[new_logits.shape[0] - 1, 2] = float("nan")
+        logits_static.copy_(new_logits)
+        pred_static.copy_(sampling_argmax(logits_static))
+        graph.replay()
+        torch.cuda.synchronize()
+        eager_len, eager_bonus = dspark_accept.simulated_bonus_from_target_predict(
+            target_predict=sampling_argmax(logits_static),
+            simulated_correct_len=cl_static,
+            bs=bs,
+            target_logits=logits_static,
+            rows_per_request=rows_per_request,
+        )
+        tc.assertTrue(torch.equal(graph_len, eager_len))
+        tc.assertTrue(torch.equal(graph_bonus, eager_bonus))
+
+    # build_accept_outs: fast path parity with NaN rows and reuse switch off.
+    bs, rows_per_request, vocab = 5, 4, 64
+    logits = torch.randn(
+        bs * rows_per_request, vocab, device=DEVICE, dtype=torch.bfloat16
+    )
+    candidates = torch.randint(
+        0, vocab, (bs, rows_per_request), device=DEVICE, dtype=torch.int64
+    )
+    target_predict = sampling_argmax(logits)
+    correct0, bonus0, cap0 = dspark_accept.AcceptGreedy.execute(
+        candidates=candidates,
+        target_logits=logits,
+        verify_num_draft_tokens=rows_per_request,
+        target_predict=target_predict,
+    )
+    prefix_lens = torch.arange(10, 10 + bs, device=DEVICE, dtype=torch.int64)
+    sim_len = torch.tensor([rows_per_request - 1], dtype=torch.int64, device=DEVICE)
+    exp_rows = torch.arange(bs, device=DEVICE) * rows_per_request + (
+        rows_per_request - 1
+    )
+    logits[exp_rows[0], 0] = float("nan")
+    logits[exp_rows[3], 7] = float("nan")
+    expected_bonus = logits.index_select(0, exp_rows).argmax(-1).to(torch.int64)
+    tp_sync = types.SimpleNamespace(sync=lambda site, value: None)
+    base_kw = dict(
+        prefix_lens=prefix_lens,
+        draft_tokens=candidates[:, 1:].contiguous(),
+        gamma=rows_per_request - 1,
+        verify_num_draft_tokens=rows_per_request,
+        tp_sync=tp_sync,
+        sync_site=None,
+        simulated_correct_len=sim_len,
+        target_logits=logits,
+        simulate_bonus_sampling_info=None,
+    )
+    with (
+        mock.patch.object(
+            dspark_verify, "_sail_reuse_bonus_argmax_enabled", return_value=True
+        ),
+        mock.patch.object(
+            dspark_accept,
+            "simulated_bonus_from_target_predict",
+            wraps=dspark_accept.simulated_bonus_from_target_predict,
+        ) as fused,
+    ):
+        out_fast = dspark_verify.build_accept_outs(
+            correct_len=correct0,
+            bonus=bonus0,
+            cap_trim_lens=cap0,
+            target_predict=target_predict,
+            **base_kw,
+        )
+    tc.assertEqual(fused.call_count, 1)
+    tc.assertTrue(torch.equal(out_fast.bonus, expected_bonus))
+    with mock.patch.object(
+        dspark_verify, "_sail_reuse_bonus_argmax_enabled", return_value=False
+    ):
+        out_off = dspark_verify.build_accept_outs(
+            correct_len=correct0,
+            bonus=bonus0,
+            cap_trim_lens=cap0,
+            target_predict=target_predict,
+            **base_kw,
+        )
+    tc.assertTrue(torch.equal(out_off.bonus, expected_bonus))
+
+
 _CASES = [
     ("accept_greedy", _case_accept_greedy),
     ("accept_sampling", _case_accept_sampling),
@@ -552,6 +720,7 @@ _CASES = [
     ("scatter_compact_to_strided", _case_scatter_compact_to_strided),
     ("schedule_verify_lens_topk", _case_schedule_verify_lens_topk),
     ("softmax_temp", _case_softmax_temp),
+    ("simulated_bonus", _case_simulated_bonus),
 ]
 
 

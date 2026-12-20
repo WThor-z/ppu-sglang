@@ -1180,8 +1180,10 @@ def build_accept_outs(
     if simulated_correct_len is not None:
         if (
             target_predict is not None
-            and simulate_bonus_sampling_info is None
+            and target_predict.is_cuda
             and target_logits is not None
+            and target_logits.is_cuda
+            and simulate_bonus_sampling_info is None
             and _sail_reuse_bonus_argmax_enabled()
             and correct_len.dtype == torch.int32
             and bonus.dtype == torch.int64
@@ -1194,6 +1196,8 @@ def build_accept_outs(
                 target_predict=target_predict,
                 simulated_correct_len=simulated_correct_len,
                 bs=bs,
+                target_logits=target_logits,
+                rows_per_request=verify_num_draft_tokens,
             )
         else:
             # The accept runs as served; only its length is replaced.
@@ -1213,10 +1217,7 @@ def build_accept_outs(
                 # The accept's bonus is the real-length row's; take the simulated row's argmax.
                 rows = _simulated_rows(correct_len, verify_num_draft_tokens)
                 bonus_logits = target_logits.index_select(0, rows)
-                if _sail_reuse_bonus_argmax_enabled():
-                    bonus = sampling_argmax(bonus_logits).to(bonus.dtype).view_as(bonus)
-                else:
-                    bonus = bonus_logits.argmax(dim=-1).to(bonus.dtype).view_as(bonus)
+                bonus = bonus_logits.argmax(dim=-1).to(bonus.dtype).view_as(bonus)
     tp_sync.sync(sync_site, correct_len)
     tp_sync.sync(sync_site, bonus)
     tp_sync.sync(sync_site, cap_trim_lens)

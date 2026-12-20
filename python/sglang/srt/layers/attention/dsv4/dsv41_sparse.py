@@ -100,6 +100,7 @@ def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
             get_platform().is_sail
             and get_platform().device_sm >= 89
             and envs.SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE.get()
+            and forward_batch.req_pool_indices.is_cuda
             and (
                 num_tokens is None
                 or num_tokens == forward_batch.req_pool_indices.numel() * repeats

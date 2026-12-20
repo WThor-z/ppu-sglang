@@ -601,6 +601,7 @@ def _apply_wo_a_bf16_matmul(
     fast_path: bool = False,
     fp8_grid: bool = False,
     emit_fp8: bool = False,
+    sail_draft_bmm: bool = False,
 ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
     # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
     # on the exact validated TP4 shapes and write token-major output directly.
@@ -669,7 +670,9 @@ def _apply_wo_a_bf16_matmul(
         and wo_a.is_contiguous()
     ):
         return _wo_a_bf16_bmm_token_major(o, wo_a)
-    if fast_path and _is_cuda:
+    # Dedicated DSpark-draft eligibility keeps this SAIL Triton path off
+    # target-model projections, whose numerics are validated on the other paths.
+    if fast_path and sail_draft_bmm and _is_cuda:
         sail_out = _sail_wo_a_bf16_bmm(o, wo_a)
         if sail_out is not None:
             return sail_out

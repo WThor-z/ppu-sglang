@@ -259,6 +259,15 @@ class PagedIndexerMetadata:
                 prepared_indices = None
                 if indices is not None and self.sail_schedule_indices is not None:
                     prepared_indices = self.sail_schedule_indices[rows]
+                    chunk_start = rows.start or 0
+                    if chunk_start:
+                        # Prepared owners carry global dummy ids -(row + 1);
+                        # rebase them to chunk-local -(chunk_row + 1).
+                        prepared_indices = torch.where(
+                            prepared_indices < 0,
+                            prepared_indices + chunk_start,
+                            prepared_indices,
+                        )
                 return sail_paged_mqa_metadata(
                     self.compressed_seq_lens[rows],
                     self.compressed_page_size,
