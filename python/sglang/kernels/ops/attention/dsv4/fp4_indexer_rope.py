@@ -6,7 +6,7 @@ queries have neither and use each token's own position.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -98,6 +98,7 @@ def index_q_rope_pack_weights(
     positions: torch.Tensor,
     head_weights: torch.Tensor,
     weight_scale: float,
+    weights_dtype: Optional[torch.dtype] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Rotate, quantize twice and pack one indexer query per (token, head), plus
     the indexer's head weights, one launch.
@@ -118,7 +119,11 @@ def index_q_rope_pack_weights(
     rows = num_tokens * heads
     payload = input.new_empty((rows, head_dim // 2), dtype=torch.int8)
     scale = input.new_empty((rows,), dtype=torch.int32)
-    weights = input.new_empty((num_tokens, heads), dtype=torch.float32)
+    if weights_dtype is None:
+        weights_dtype = torch.float32
+    if weights_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError(f"unsupported index head-weights dtype: {weights_dtype}")
+    weights = input.new_empty((num_tokens, heads), dtype=weights_dtype)
 
     _jit_index_q_module(head_dim, freqs_cis.shape[-1]).index_q_weights(
         input,
