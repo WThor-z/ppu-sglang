@@ -2234,6 +2234,10 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # Strict-BF16 SAIL DSpark draft: route pure-SWA draft attention through the
+    # fused MegaAttention BF16 decode path. Enabled by default on SAIL; set to 0
+    # to opt out.
+    SGLANG_OPT_SAIL_DSPARK_MEGA_ATTN = EnvBool(_default_sail)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
