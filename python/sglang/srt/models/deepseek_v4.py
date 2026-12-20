@@ -2103,7 +2103,7 @@ class MQALayer(MqaAttentionBase):
                 )
                 return deepgemm_mxfp8_linear_input(y, y_sf)
             if self._v41f_tail_output_enabled(rows):
-                o = q.new_empty((rows, 5120))
+                o = q.new_empty((rows, 5120), dtype=torch.bfloat16)
             else:
                 o = q.new_empty((rows, self.n_local_groups, self.o_lora_rank))
             bcg_deepseek_v4_mega_attention_with_output(self, q, o, attn_sink)

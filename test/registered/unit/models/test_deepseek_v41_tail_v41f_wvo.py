@@ -87,6 +87,35 @@ class TestTailV41fWvO(CustomTestCase):
         self.assertEqual(out.shape, (4, 5120))
         self.assertEqual(out.dtype, torch.bfloat16)
 
+    def test_tail_forward_allocates_bf16_for_non_bf16_query(self):
+        layer = _make_forward_layer()
+        q = torch.zeros((4, 64, 512), dtype=torch.float16)
+        sink = torch.zeros(64)
+        with (
+            mock.patch.object(
+                deepseek_v4,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=True),
+            ),
+            mock.patch.object(deepseek_v4, "in_replay_tail_graph", return_value=True),
+            mock.patch.object(
+                deepseek_v4, "is_in_breakable_cuda_graph", return_value=True
+            ),
+            mock.patch.object(
+                deepseek_v4, "bcg_deepseek_v4_mega_attention_with_output"
+            ) as bcg,
+        ):
+            out = layer._forward_mega(
+                q,
+                64,
+                sink,
+                SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+                SimpleNamespace(packed_query_buffer=None),
+            )
+        bcg.assert_called_once()
+        self.assertEqual(out.shape, (4, 5120))
+        self.assertEqual(out.dtype, torch.bfloat16)
+
     def test_tail_gates_fall_back_to_wo_a_buffer(self):
         cases = (
             ("non_sail", _make_forward_layer(), dict(is_sail=False)),
