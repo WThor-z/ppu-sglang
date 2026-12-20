@@ -653,11 +653,46 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
 
+    def _sail_deepgemm_w2(
+        self, latent_states: torch.Tensor, weight: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        if not (is_sail() and get_platform().device_sm >= 89):
+            return None
+        if not (
+            latent_states.is_cuda
+            and latent_states.dtype == weight.dtype == torch.bfloat16
+            and latent_states.dim() == 2
+            and weight.dim() == 2
+            and latent_states.shape[0] > 0
+            and latent_states.shape[1] == weight.shape[1]
+            and weight.shape[1] % 16 == 0
+            and weight.shape[0] % 2 == 0
+            and latent_states.is_contiguous()
+            and weight.is_contiguous()
+            and latent_states.data_ptr() % 16 == 0
+            and weight.data_ptr() % 16 == 0
+        ):
+            return None
+        try:
+            import deep_gemm
+
+            gemm = getattr(deep_gemm, "bf16_gemm_nt", None)
+            if not callable(gemm):
+                return None
+            out = latent_states.new_empty((latent_states.shape[0], weight.shape[0]))
+            gemm(latent_states, weight, out)
+            return out
+        except Exception:
+            return None
+
     def project_bias(
         self, latent_states: torch.Tensor, *, weight: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         weight = self.markov_w2.weight if weight is None else weight
         if self._opt_markov_w2_bf16:
+            out = self._sail_deepgemm_w2(latent_states.to(weight.dtype), weight)
+            if out is not None:
+                return out.float()
             return F.linear(latent_states.to(weight.dtype), weight).float()
         return F.linear(latent_states.float(), weight)
 
@@ -678,6 +713,9 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         ]
         if self._opt_markov_w2_bf16:
             # Keep the bias in BF16; the step add upcasts it to FP32.
+            out = self._sail_deepgemm_w2(latent.to(weight_local.dtype), weight_local)
+            if out is not None:
+                return out, state
             return F.linear(latent.to(weight_local.dtype), weight_local), state
         return F.linear(latent.float(), weight_local), state
 
