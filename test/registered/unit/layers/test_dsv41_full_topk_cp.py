@@ -89,6 +89,21 @@ class TestDSV41FullTopKCP(CustomTestCase):
         torch.testing.assert_close(inputs.out_raw_indices, expected_raw)
         torch.testing.assert_close(inputs.out_page_indices, expected_page)
 
+    def test_index_queries_omits_none_projected_kwarg(self):
+        from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
+            _call_indexer_queries,
+        )
+
+        legacy = SimpleNamespace(queries=lambda q, freqs: (q, freqs))
+        self.assertEqual(_call_indexer_queries(legacy, "q", "f"), ("q", "f"))
+        projected = torch.ones(4)
+        with_kwarg = SimpleNamespace(
+            queries=lambda q, freqs, projected_index_q=None: (
+                q if projected_index_q is None else projected_index_q
+            )
+        )
+        self.assertIs(_call_indexer_queries(with_kwarg, "q", "f", projected), projected)
+
     def test_interleaved_cp_topk_with_prefix_and_empty_requests(self):
         lengths = [3, 0, 9]
         req = torch.repeat_interleave(torch.tensor([5, 2, 7]), torch.tensor(lengths))

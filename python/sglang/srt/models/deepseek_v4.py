@@ -1783,6 +1783,7 @@ class MQALayer(MqaAttentionBase):
             or scale.dtype != torch.float32
             or scale.numel() != rows
             or linear.bias is not None
+            or getattr(linear, "input_scale", None) is not None
         ):
             return None
         if weight.shape == (cols, rows):
@@ -1883,6 +1884,7 @@ class MQALayer(MqaAttentionBase):
             or is_in_breakable_cuda_graph()
             or in_replay_tail_graph()
             or forward_batch.forward_mode.is_idle()
+            or envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
         ):
             return False
         if not is_cp_active(forward_batch):

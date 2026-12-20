@@ -69,7 +69,9 @@ def _store_rank_ordered_rows(
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
-    slot = tl.load(Slots + row)
+    # Slots are int32; widen before computing offsets so caches larger than
+    # 8 GiB do not wrap a signed 32-bit word offset.
+    slot = tl.load(Slots + row).to(tl.int64)
     if (slot > 0) & (slot < PAGES * PAGE_SIZE):
         if HAS_INDEX:
             source = tl.load(GatherIndex + row)

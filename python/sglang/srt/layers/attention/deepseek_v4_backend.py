@@ -2779,14 +2779,7 @@ class DeepseekV4AttnBackend(
 
     @functools.cached_property
     def _v41f_qkv_slots_enabled(self) -> bool:
-        token_fp8 = getattr(envs, "SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8", None)
-        if not (
-            is_sail()
-            and self.is_dsv41
-            and token_fp8 is not None
-            and token_fp8.get()
-            and envs.SGLANG_OPT_V41F_QKV_LORA.get()
-        ):
+        if not (is_sail() and self.is_dsv41 and envs.SGLANG_OPT_V41F_QKV_LORA.get()):
             return False
         from sglang.srt.models.deepseek_v4 import _v41f_enabled_projections
 

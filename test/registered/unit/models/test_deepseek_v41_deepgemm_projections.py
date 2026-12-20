@@ -132,10 +132,7 @@ class TestDeepseekV41DeepGemmProjections(CustomTestCase):
                         deepseek_v4_backend.DeepseekV4AttnBackend
                     )
                     backend.is_dsv41 = True
-                    self.assertEqual(
-                        backend._v41f_qkv_slots_enabled,
-                        expected[0] and token_fp8 is not None,
-                    )
+                    self.assertEqual(backend._v41f_qkv_slots_enabled, expected[0])
                 self.assertEqual(
                     (
                         layer._v41f_qkv_weights is not None,
@@ -143,6 +140,84 @@ class TestDeepseekV41DeepGemmProjections(CustomTestCase):
                     ),
                     expected,
                 )
+
+    def test_qkv_slots_enabled_without_token_fp8_producer(self):
+        flag = mock.Mock()
+        flag.get.return_value = True
+        backend_cls = deepseek_v4_backend.DeepseekV4AttnBackend
+        with (
+            mock.patch.object(deepseek_v4_backend, "is_sail", return_value=True),
+            mock.patch.object(
+                deepseek_v4_backend,
+                "envs",
+                SimpleNamespace(SGLANG_OPT_V41F_QKV_LORA=flag),
+            ),
+            mock.patch.object(
+                deepseek_v4,
+                "_v41f_enabled_projections",
+                return_value=(True, False),
+            ),
+        ):
+            backend = backend_cls.__new__(backend_cls)
+            backend.is_dsv41 = True
+            # A missing Mega-mHC producer attribute must not disable slot prep.
+            self.assertTrue(backend._v41f_qkv_slots_enabled)
+
+        backend = backend_cls.__new__(backend_cls)
+        backend.is_dsv41 = True
+        token_fp8 = getattr(
+            deepseek_v4.envs, "SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8", None
+        )
+        with (
+            mock.patch.object(deepseek_v4_backend, "is_sail", return_value=True),
+            deepseek_v4.envs.SGLANG_OPT_V41F_QKV_LORA.override(True),
+            mock.patch.object(
+                deepseek_v4,
+                "_v41f_enabled_projections",
+                return_value=(True, False),
+            ),
+        ):
+            ctx = token_fp8.override(False) if token_fp8 is not None else nullcontext()
+            with ctx:
+                # Explicitly disabling the producer must not disable slot prep.
+                self.assertTrue(backend._v41f_qkv_slots_enabled)
+
+    def test_channel_weight_rejects_static_input_scale(self):
+        weight = torch.empty((32, 64), dtype=torch.float8_e4m3fn)
+        scale = torch.ones((32, 1), dtype=torch.float32)
+        layer = SimpleNamespace(
+            weight=weight,
+            weight_scale=scale,
+            bias=None,
+            input_scale=torch.tensor(0.5),
+        )
+        self.assertIsNone(MQALayer._v41f_channel_weight(layer, 32, 64))
+        layer.input_scale = None
+        fused_weight, fused_scale = MQALayer._v41f_channel_weight(layer, 32, 64)
+        self.assertIsNotNone(fused_weight)
+        self.assertIsNotNone(fused_scale)
+
+    def test_bf16_kv_quant_source_skips_qkv_fusion(self):
+        layer = MQALayer.__new__(MQALayer)
+        layer.__dict__.update(attn_tp_size=1, _v41f_qkv_weights=(None,) * 6)
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+        )
+        with (
+            mock.patch.object(
+                deepseek_v4, "is_in_breakable_cuda_graph", return_value=False
+            ),
+            mock.patch.object(deepseek_v4, "in_replay_tail_graph", return_value=False),
+            mock.patch.object(deepseek_v4, "is_cp_active", return_value=False),
+            mock.patch(
+                "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
+                return_value=False,
+            ),
+        ):
+            with deepseek_v4.envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.override(False):
+                self.assertTrue(layer._can_use_v41f_qkv(batch, 2))
+            with deepseek_v4.envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.override(True):
+                self.assertFalse(layer._can_use_v41f_qkv(batch, 2))
 
     def test_contiguous_channel_weights_share_storage(self):
         weight = torch.empty((32, 64), dtype=torch.float8_e4m3fn)

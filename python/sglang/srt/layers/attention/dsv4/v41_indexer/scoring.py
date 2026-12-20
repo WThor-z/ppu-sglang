@@ -198,6 +198,19 @@ def get_low_ratio_index_k(
     return token_to_kv_pool.get_low_ratio_index_k_fp4(inputs.layer_id, k_slots)
 
 
+def _call_indexer_queries(
+    indexer: DeepseekV41Indexer,
+    q_lora: Optional[torch.Tensor],
+    freqs_cis: torch.Tensor,
+    projected_index_q: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    # Older test fixtures expose queries(q, freqs) without the optional keyword;
+    # only forward projected_index_q when one was actually supplied.
+    if projected_index_q is None:
+        return indexer.queries(q_lora, freqs_cis)
+    return indexer.queries(q_lora, freqs_cis, projected_index_q=projected_index_q)
+
+
 def _index_q_and_weights(
     *,
     indexer: DeepseekV41Indexer,
@@ -610,8 +623,8 @@ def prefill_requests(
         )
     )
     inputs.reset_outputs()
-    q = indexer.queries(
-        inputs.q_lora, inputs.freqs_cis[pos], projected_index_q=inputs.projected_index_q
+    q = _call_indexer_queries(
+        indexer, inputs.q_lora, inputs.freqs_cis[pos], inputs.projected_index_q
     )
     weights = indexer.head_weights(inputs.x)
     # A compressed position is visible once the query has passed its last token.
@@ -788,8 +801,8 @@ def decode_score_chunks(
     lmax = min(metadata.max_compressed_seq_len, req_to_token.shape[1] // ratio)
     if lmax == 0:
         return
-    q = indexer.queries(
-        inputs.q_lora, inputs.freqs_cis[pos], projected_index_q=inputs.projected_index_q
+    q = _call_indexer_queries(
+        indexer, inputs.q_lora, inputs.freqs_cis[pos], inputs.projected_index_q
     )
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
