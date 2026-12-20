@@ -2238,6 +2238,9 @@ class Envs:
     # fused MegaAttention BF16 decode path. Enabled by default on SAIL; set to 0
     # to opt out.
     SGLANG_OPT_SAIL_DSPARK_MEGA_ATTN = EnvBool(_default_sail)
+    # Fuse the pending mHC post (including a deferred shared-expert add) with the
+    # Engram gate on SAIL. Enabled by default on SAIL; set to 0 to opt out.
+    SGLANG_OPT_SAIL_ENGRAM_POST_GATE = EnvBool(_default_sail)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

@@ -401,6 +401,71 @@ def materialize(hidden_states, batch, *, consume=True, next=None):
     return result
 
 
+def materialize_engram(
+    hidden_states,
+    batch,
+    *,
+    engram,
+    hash_ids,
+    input_ids,
+    cp_all_tokens=False,
+):
+    """Fuse the pending mHC post (incl. a deferred shared add) into the Engram
+    gate on SAIL and return the post-Engram state, or None for the regular path."""
+    from sglang.kernels.ops.embeddings.engram_gate import engram_post_gate_available
+
+    stream = residual_batch.stream_of(batch)
+    stream.check(hidden_states)
+    pending = stream.pending
+    if pending is None or pending.owed is not None:
+        return None
+    update = pending.update
+    if not isinstance(update, HcUpdate) or update.attention:
+        return None
+    layer = update.layer
+    if not layer.boundary_pre_from_prev or not layer.boundary_mhc_fusions:
+        return None
+    state = stream.residual
+    if state is None:
+        return None
+    residual = getattr(state, "streams", None)
+    if not isinstance(residual, torch.Tensor):
+        return None
+    out = pending.value
+    if isinstance(out, torch.Tensor):
+        y, shared = out, None
+    else:
+        y = getattr(out, "routed", None)
+        shared = getattr(out, "shared", None)
+        if not isinstance(y, torch.Tensor):
+            return None
+        if shared is not None and not isinstance(shared, torch.Tensor):
+            return None
+    if not engram_post_gate_available(residual, y, shared):
+        return None
+    hc = getattr(layer, "ffn_hc", None)
+    if hc is None:
+        return None
+    pre, post_mix, comb = mhc._compute_triplet(
+        hc,
+        residual,
+        getattr(state, "stats_stream", None),
+        getattr(state, "stats", None),
+        getattr(state, "batch", batch),
+    )
+    new_residual = engram(
+        residual,
+        hash_ids,
+        batch,
+        input_ids=input_ids,
+        cp_all_tokens=cp_all_tokens,
+        post_fusion=(y, shared, post_mix, comb),
+    )
+    result = mhc.HcState(new_residual, pre)
+    stream.write(result)
+    return result
+
+
 def stages(config, layer_id, *, layer=None):
     from sglang.srt.layers.layer_boundary.layout import token_axis_sizes
 
