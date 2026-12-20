@@ -18,6 +18,9 @@ from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
+    _sail_deepgemm_bf16_linear,
+)
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
@@ -656,34 +659,7 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     def _sail_deepgemm_w2(
         self, latent_states: torch.Tensor, weight: torch.Tensor
     ) -> Optional[torch.Tensor]:
-        if not (is_sail() and get_platform().device_sm >= 89):
-            return None
-        if not (
-            latent_states.is_cuda
-            and latent_states.dtype == weight.dtype == torch.bfloat16
-            and latent_states.dim() == 2
-            and weight.dim() == 2
-            and latent_states.shape[0] > 0
-            and latent_states.shape[1] == weight.shape[1]
-            and weight.shape[1] % 16 == 0
-            and weight.shape[0] % 2 == 0
-            and latent_states.is_contiguous()
-            and weight.is_contiguous()
-            and latent_states.data_ptr() % 16 == 0
-            and weight.data_ptr() % 16 == 0
-        ):
-            return None
-        try:
-            import deep_gemm
-
-            gemm = getattr(deep_gemm, "bf16_gemm_nt", None)
-            if not callable(gemm):
-                return None
-            out = latent_states.new_empty((latent_states.shape[0], weight.shape[0]))
-            gemm(latent_states, weight, out)
-            return out
-        except Exception:
-            return None
+        return _sail_deepgemm_bf16_linear(latent_states, weight)
 
     def project_bias(
         self, latent_states: torch.Tensor, *, weight: Optional[torch.Tensor] = None
