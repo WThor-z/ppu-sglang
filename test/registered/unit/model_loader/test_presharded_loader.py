@@ -955,6 +955,56 @@ class TestShardConfig(unittest.TestCase):
             for cfg in configs.values():
                 self.assertFalse(loader._shard_config_matches(tmp, cfg))
 
+    def test_dspark_mega_layout_separates_processed_query_weights(self):
+        from sglang.srt.environ import envs
+
+        loader = object.__new__(PreshardedModelLoader)
+        model_config = SimpleNamespace(
+            quantization=None,
+            dtype=torch.bfloat16,
+            hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLMDSpark"]),
+        )
+        platform = SimpleNamespace(is_sail=True, device_sm=89)
+        configs = {}
+        with (
+            get_context().override_server_args(model_path="dummy"),
+            mock.patch.object(
+                loader, "_compute_structural_signature", return_value="sig"
+            ),
+            mock.patch(
+                "sglang.srt.layers.dp_attention.get_moe_cp_size", return_value=1
+            ),
+            mock.patch(
+                "sglang.srt.model_loader.loader.get_platform",
+                return_value=platform,
+            ),
+            mock.patch(
+                "sglang.srt.model_loader.loader.get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(enable_fp32_lm_head=False),
+                    moe=SimpleNamespace(
+                        ep_num_redundant_experts=0,
+                        enable_eplb=False,
+                        init_expert_location="trivial",
+                    ),
+                    kernel=SimpleNamespace(dsv4_attn_backend="flashmla_mega"),
+                ),
+            ),
+        ):
+            for enabled in (False, True):
+                with envs.SGLANG_OPT_SAIL_DSPARK_MEGA_ATTN.override(enabled):
+                    cfg = loader._collect_shard_config(model_config)
+                layout = cfg["sail_dspark_mega_attn_layout"]
+                self.assertEqual(layout["enabled_env"], enabled)
+                self.assertEqual(layout["backend"], "flashmla_mega")
+                self.assertTrue(layout["is_sail"])
+                self.assertEqual(layout["device_sm"], 89)
+                configs[enabled] = cfg
+        self.assertNotEqual(
+            loader._build_subfolder_name(configs[False]),
+            loader._build_subfolder_name(configs[True]),
+        )
+
     def test_shard_config_matches_equality_and_missing(self):
         # Match must require exact stored equality; missing/mismatched
         # shard_config is a cache miss (never raises) so reload re-dumps.

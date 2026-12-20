@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_parallel,
+    get_platform,
     get_server_args,
     get_spec,
 )
@@ -1885,6 +1886,29 @@ class PreshardedModelLoader(DefaultModelLoader):
             shard_config["flashinfer_cutedsl_swap_ab"] = use_cutedsl_moe_swap_ab(
                 target_device or torch.device(current_platform.device_type)
             )
+        architectures = (
+            getattr(getattr(model_config, "hf_config", None), "architectures", None)
+            or ()
+        )
+        if isinstance(architectures, str):
+            architectures = (architectures,)
+        if any("dspark" in str(arch).lower() for arch in architectures):
+            # DSpark MegaAttention pre-permutes wq_b rows at load time; keep
+            # optimization selection and architecture in the cache key.
+            def _safe_value(fn, default):
+                try:
+                    return fn()
+                except (AssertionError, AttributeError, RuntimeError, ValueError):
+                    return default
+
+            shard_config["sail_dspark_mega_attn_layout"] = {
+                "enabled_env": bool(envs.SGLANG_OPT_SAIL_DSPARK_MEGA_ATTN.get()),
+                "backend": _safe_value(
+                    lambda: get_exec().kernel.dsv4_attn_backend, None
+                ),
+                "is_sail": bool(_safe_value(lambda: get_platform().is_sail, False)),
+                "device_sm": _safe_value(lambda: get_platform().device_sm, 0),
+            }
         return shard_config
 
     @staticmethod
@@ -2591,6 +2615,9 @@ class PreshardedModelLoader(DefaultModelLoader):
                 )
 
             self._rebind_parameter_aliases(model)
+            post_presharded = getattr(model, "post_presharded_load", None)
+            if callable(post_presharded):
+                post_presharded()
 
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)

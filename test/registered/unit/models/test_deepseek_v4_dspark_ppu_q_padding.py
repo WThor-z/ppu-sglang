@@ -158,7 +158,7 @@ def _make_fake_dspark_attn():
         n_local_groups * o_lora_rank, n_local_heads * head_dim // n_local_groups
     )
 
-    def _compute_q(x, positions, q_out=None):
+    def _compute_q(x, positions, q_out=None, *, mega=False):
         if q_out is not None:
             return q_out
         return torch.zeros(x.shape[0], n_local_heads, head_dim)
@@ -185,6 +185,7 @@ def _make_fake_dspark_attn():
         kv_proj_only=lambda x: torch.zeros(x.shape[0], head_dim, dtype=x.dtype),
         _store_block_kv=lambda **kwargs: None,
         _compute_q=_compute_q,
+        _mega_decode_active=lambda: False,
         _local_attn_sink=lambda: torch.zeros(max(n_local_heads, dspark._PAD_NUM_HEADS)),
     )
 
@@ -283,6 +284,120 @@ class TestDSparkAttentionQPadding(CustomTestCase):
         padded_sink = DSparkAttention._local_attn_sink(fake)
         self.assertEqual(padded_sink.shape[0], dspark._PAD_NUM_HEADS)
         self.assertTrue(torch.equal(padded_sink[:n_local_heads], full_sink[24:32]))
+
+
+class TestDSparkMegaQueryLayout(CustomTestCase):
+    """Permuted wq_b rows must only change layout on the Mega path."""
+
+    @staticmethod
+    def _make_attn(*, permuted: bool):
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            pack_query,
+        )
+
+        heads, head_dim = 8, 512
+        natural = (
+            torch.arange(2 * heads * head_dim, dtype=torch.float32).reshape(
+                2, heads, head_dim
+            )
+            * 0.001
+        )
+        permuted_rows = (
+            natural.view(2, heads, 32, 16).transpose(1, 2).reshape(2, heads * head_dim)
+        )
+        packed = pack_query(natural, heads)
+        return SimpleNamespace(
+            n_local_heads=heads,
+            head_dim=head_dim,
+            rope_head_dim=64,
+            q_head_norm=False,
+            mega_wq_b_permuted=permuted,
+            freqs_cis=torch.complex(torch.ones(64, 32), torch.zeros(64, 32)),
+            wq_a=lambda x: (x, None),
+            q_norm=lambda x: x,
+            wq_b=lambda x: (permuted_rows, None),
+            expected_natural=natural,
+            expected_packed=packed.view(2, heads, head_dim),
+        )
+
+    def test_legacy_path_unpermutes_query_rows(self):
+        attn = self._make_attn(permuted=True)
+        positions = torch.zeros(2, dtype=torch.int32)
+        with patch.object(dspark, "fused_rope_inplace", lambda *a, **kw: None):
+            q = DSparkAttention._compute_q(
+                attn, torch.empty(2, 8, dtype=torch.float32), positions, mega=False
+            )
+        torch.testing.assert_close(q, attn.expected_natural, rtol=0, atol=0)
+
+    def test_mega_path_uses_permuted_rows_without_repack(self):
+        attn = self._make_attn(permuted=True)
+        positions = torch.zeros(2, dtype=torch.int32)
+        q = DSparkAttention._compute_q(
+            attn, torch.empty(2, 8, dtype=torch.float32), positions, mega=True
+        )
+        torch.testing.assert_close(q, attn.expected_packed, rtol=0, atol=0)
+
+    def test_mega_path_packs_unpermuted_rows(self):
+        attn = self._make_attn(permuted=False)
+        attn.wq_b = lambda x: (attn.expected_natural.reshape(2, -1), None)
+        positions = torch.zeros(2, dtype=torch.int32)
+        q = DSparkAttention._compute_q(
+            attn, torch.empty(2, 8, dtype=torch.float32), positions, mega=True
+        )
+        torch.testing.assert_close(q, attn.expected_packed, rtol=0, atol=0)
+
+    def test_mega_setup_records_layout_and_locks_online_updates(self):
+        heads, groups, rank, head_dim = 64, 8, 4, 512
+        width = heads * head_dim // groups
+        attn = SimpleNamespace(
+            mega_decode_enabled=True,
+            _mega_setup_done=False,
+            mega_cos_sin_cache=object(),
+            mega_wo_a=None,
+            mega_wq_b_permuted=False,
+            mega_wq_b_layout=torch.zeros(1, dtype=torch.int32),
+            n_local_groups=groups,
+            o_lora_rank=rank,
+            n_local_heads=heads,
+            head_dim=head_dim,
+            wo_a=SimpleNamespace(
+                weight=torch.nn.Parameter(
+                    torch.randn(groups * rank, width, dtype=torch.bfloat16),
+                    requires_grad=False,
+                )
+            ),
+            wq_b=SimpleNamespace(),
+        )
+        attn._wq_b_is_ppu_per_channel_fp8 = lambda: False
+        attn._set_mega_derived_weight_error = lambda: (
+            DSparkAttention._set_mega_derived_weight_error(attn)
+        )
+        DSparkAttention.setup_mega_attention(attn)
+        self.assertIsNotNone(attn.mega_wo_a)
+        self.assertTrue(attn.mega_wo_a.is_contiguous())
+        self.assertEqual(int(attn.mega_wq_b_layout.item()), 0)
+        self.assertIn(
+            "SGLANG_OPT_SAIL_DSPARK_MEGA_ATTN",
+            attn._derived_weight_cache_error,
+        )
+
+    def test_restore_layout_marker_syncs_permutation_state(self):
+        attn = SimpleNamespace(
+            mega_decode_enabled=True,
+            mega_wo_a=torch.ones(1),
+            mega_wq_b_permuted=False,
+            mega_wq_b_layout=torch.ones(1, dtype=torch.int32),
+            _mega_setup_done=False,
+        )
+        attn._set_mega_derived_weight_error = lambda: (
+            DSparkAttention._set_mega_derived_weight_error(attn)
+        )
+        DSparkAttention.restore_mega_attention_state(attn)
+        self.assertTrue(attn.mega_wq_b_permuted)
+        self.assertTrue(attn._mega_setup_done)
+        self.assertIn(
+            "SGLANG_OPT_SAIL_DSPARK_MEGA_ATTN", attn._derived_weight_cache_error
+        )
 
 
 if __name__ == "__main__":

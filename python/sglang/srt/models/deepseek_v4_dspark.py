@@ -165,6 +165,10 @@ class DSparkAttention(MqaAttentionBase):
             and self.is_dsv41
             and get_platform().device_sm >= 89
             and envs.SGLANG_OPT_SAIL_DSPARK_MEGA_ATTN.get()
+            and not (
+                get_parallel().enable_cp_decode_attn_tp
+                and get_parallel().attn_cp_size > 1
+            )
             and not self.q_head_norm
             and self.attn_tp_size == 1
             and self.n_local_heads == 64
@@ -176,6 +180,7 @@ class DSparkAttention(MqaAttentionBase):
         self.mega_cos_sin_cache = None
         self.mega_wo_a = None
         self.mega_wq_b_permuted = False
+        self.mega_wq_b_layout = None
         self._mega_setup_done = False
         if self.mega_decode_enabled:
             from sglang.kernels.ops.attention.dsv4.rope import (
@@ -183,6 +188,9 @@ class DSparkAttention(MqaAttentionBase):
             )
 
             self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
+            self.mega_wq_b_layout = torch.zeros(
+                1, dtype=torch.int32, device=self.wq_b.weight.device
+            )
 
     def _wq_b_is_ppu_per_channel_fp8(self) -> bool:
         from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
@@ -195,6 +203,13 @@ class DSparkAttention(MqaAttentionBase):
             and getattr(self.wq_b, "weight_scale", None) is not None
             and self.wq_b.weight_scale.numel() == self.n_local_heads * self.head_dim
             and self.wq_b.weight.shape[0] == self.n_local_heads * self.head_dim
+        )
+
+    def _set_mega_derived_weight_error(self) -> None:
+        self._derived_weight_cache_error = (
+            "Online weight updates are not supported with "
+            "SGLANG_OPT_SAIL_DSPARK_MEGA_ATTN: the SAIL MegaAttention draft path "
+            "pre-permutes wq_b/wo_a weights at load time."
         )
 
     def setup_mega_attention(self) -> None:
@@ -222,6 +237,19 @@ class DSparkAttention(MqaAttentionBase):
             for param in (self.wq_b.weight, self.wq_b.weight_scale):
                 param.data.copy_(interleave_query_rows(param.data, self.n_local_heads))
             self.mega_wq_b_permuted = True
+            if self.mega_wq_b_layout is not None:
+                self.mega_wq_b_layout.fill_(1)
+        self._set_mega_derived_weight_error()
+
+    def restore_mega_attention_state(self) -> None:
+        if not self.mega_decode_enabled:
+            return
+        layout = getattr(self, "mega_wq_b_layout", None)
+        if layout is not None and layout.numel() > 0:
+            self.mega_wq_b_permuted = bool(int(layout.reshape(-1)[0].item()))
+        self._mega_setup_done = True
+        if self.mega_wq_b_permuted or self.mega_wo_a is not None:
+            self._set_mega_derived_weight_error()
 
     def _mega_decode_active(self) -> bool:
         return (
@@ -278,8 +306,8 @@ class DSparkAttention(MqaAttentionBase):
         q, _ = self.wq_a(x)
         q = self.q_norm(q)
         q, _ = self.wq_b(q)
-        q = q.view(-1, self.n_local_heads, self.head_dim)
         if mega:
+            q = q.view(-1, self.n_local_heads, self.head_dim)
             # The fused MegaAttention decode kernel applies Q RoPE itself and
             # consumes the kernel's permuted [32][heads][16] query layout.
             if not self.mega_wq_b_permuted:
@@ -289,6 +317,15 @@ class DSparkAttention(MqaAttentionBase):
 
                 q = pack_query(q, self.n_local_heads)
             return q
+        if self.mega_wq_b_permuted:
+            q = (
+                q.view(-1, self.head_dim // 16, self.n_local_heads, 16)
+                .transpose(1, 2)
+                .contiguous()
+                .view(-1, self.n_local_heads, self.head_dim)
+            )
+        else:
+            q = q.view(-1, self.n_local_heads, self.head_dim)
         if not self.q_head_norm:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
@@ -1259,6 +1296,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
             stage.self_attn.setup_mega_attention()
+            stage.refresh_mhc_norm_weight_cache()
+
+    def post_presharded_load(self) -> None:
+        for stage in self.stages:
+            stage.self_attn.restore_mega_attention_state()
             stage.refresh_mhc_norm_weight_cache()
 
     def _assert_confidence_head_loaded(
