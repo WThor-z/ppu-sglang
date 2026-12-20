@@ -690,6 +690,9 @@ class Envs:
     SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # SAIL: reuse the target verify argmax ids for the simulated-acceptance bonus
+    # select instead of re-gathering the [bs, vocab] rows and running torch.argmax.
+    SGLANG_OPT_SAIL_DSPARK_REUSE_BONUS_ARGMAX = EnvBool(_default_sail)
 
     # ===================================================================
     # Memory pools and KV-cache sizing
@@ -2347,6 +2350,9 @@ class Envs:
     SGLANG_OPT_DSV41_TARGET_METADATA_EARLY = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # SAIL SM89+: fuse the tiny PyTorch elementwise/index ops of the target
+    # verify metadata build into single-launch Triton kernels.
+    SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE = EnvBool(_default_sail)
     # Decode / verify graph replays whose metadata glue graph is captured skip the
     # replay ForwardBatch view (the graph reads slots and buffers by address).
     SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW = EnvBool(
@@ -2818,6 +2824,10 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
     # Opt-in SAIL SM89+ MXFP4 weights with per-token FP8 activations.
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
+    # SAIL SM89+: route the DSpark draft attention's BF16 wo_a batched einsum
+    # (o [T,G,D] @ wo_a [G,R,D] -> [T,G,R]) to one token-major Triton GEMM
+    # instead of torch.einsum's acBLAS bmm + split-k reduction + permute copy.
+    SGLANG_OPT_SAIL_DSPARK_WO_A_BMM = EnvBool(_default_sail)
     # Manual W4A8 validation/benchmark controls (no effect on serving).
     SGLANG_TEST_PPU_W4A8 = EnvBool(False)
     SGLANG_TEST_PPU_W4A8_REAL_SHAPE = EnvBool(False)

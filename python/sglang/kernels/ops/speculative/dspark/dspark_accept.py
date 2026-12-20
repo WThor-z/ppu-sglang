@@ -858,6 +858,59 @@ def gather_row_bonus_triton(*, table: torch.Tensor, idx: torch.Tensor) -> torch.
     return out
 
 
+@triton.jit
+def _sail_simulated_bonus_from_target_predict_kernel(
+    target_predict_ptr,
+    correct_len_scalar_ptr,
+    correct_len_out_ptr,
+    bonus_out_ptr,
+    bs,
+    T: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.arange(0, BLOCK)
+    mask = row < bs
+    correct = tl.load(correct_len_scalar_ptr).to(tl.int32)
+    correct_i64 = correct.to(tl.int64)
+    token = tl.load(
+        target_predict_ptr + row.to(tl.int64) * T + correct_i64,
+        mask=mask,
+        other=0,
+    )
+    tl.store(correct_len_out_ptr + row, correct, mask=mask)
+    tl.store(bonus_out_ptr + row, token.to(tl.int64), mask=mask)
+
+
+def simulated_bonus_from_target_predict(
+    *,
+    target_predict: torch.Tensor,
+    simulated_correct_len: torch.Tensor,
+    bs: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """correct_len [bs] int32 and the bonus id at that column, from target_predict.
+
+    ``target_predict`` is the [bs * T] argmax ids already computed by AcceptGreedy;
+    this replaces re-gathering the full [bs, vocab] rows and running torch.argmax.
+    """
+    target_predict = target_predict.reshape(-1)
+    T = target_predict.numel() // bs
+    assert target_predict.numel() == bs * T and T > 0
+    device = target_predict.device
+    correct_len = torch.empty(bs, dtype=torch.int32, device=device)
+    bonus = torch.empty(bs, dtype=torch.int64, device=device)
+    BLOCK = triton.next_power_of_2(max(bs, 1))
+    _sail_simulated_bonus_from_target_predict_kernel[(1,)](
+        target_predict.contiguous(),
+        simulated_correct_len.contiguous(),
+        correct_len,
+        bonus,
+        bs,
+        T=T,
+        BLOCK=BLOCK,
+    )
+    return correct_len, bonus
+
+
 def accept_greedy_triton(
     *,
     candidates: torch.Tensor,

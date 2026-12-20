@@ -39,6 +39,7 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
 )
 from sglang.kernels.ops.attention.flash_mla_sm120 import SM120_DECODE_MAX_TOKENS
 from sglang.kernels.ops.gemm.dsv4_wo_a import (
+    SAIL_WO_A_BMM_CONFIG,
     wo_a_bf16_gemv,
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
@@ -548,6 +549,48 @@ def _wo_a_bf16_bmm_token_major(o: torch.Tensor, wo_a: torch.Tensor) -> torch.Ten
     return result
 
 
+_wo_a_sail_bmm_disabled = False
+
+
+def _sail_wo_a_bf16_bmm(o: torch.Tensor, wo_a: torch.Tensor) -> Optional[torch.Tensor]:
+    global _wo_a_sail_bmm_disabled
+    if (
+        _wo_a_sail_bmm_disabled
+        or not get_platform().is_sail
+        or get_platform().device_sm < 89
+        or not envs.SGLANG_OPT_SAIL_DSPARK_WO_A_BMM.get()
+    ):
+        return None
+    if not (
+        o.ndim == 3
+        and wo_a.ndim == 3
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        # Single M-tile gate (T <= BM): one M-tile streams the weight once; past
+        # BM a second M-tile re-reads the whole [G, R, D] weight and loses to the
+        # acBLAS einsum path. Small T below 32 is launch/weight-bound.
+        and 32 <= o.shape[0] <= SAIL_WO_A_BMM_CONFIG["BM"]
+        and o.shape[1] == wo_a.shape[0]
+        and o.shape[2] == wo_a.shape[2]
+        and o.shape[2] % 128 == 0
+        and wo_a.shape[1] % 128 == 0
+        and o.stride(2) == 1
+        and wo_a.is_contiguous()
+    ):
+        return None
+    try:
+        from sglang.kernels.ops.gemm.dsv4_wo_a import wo_a_bf16_bmm_bf16_sail
+
+        return wo_a_bf16_bmm_bf16_sail(o, wo_a)
+    except Exception as err:
+        _wo_a_sail_bmm_disabled = True
+        logger.warning(
+            "SAIL wo_a batched BF16 GEMM failed; disabling it and falling back "
+            "to einsum for the rest of this process: %s",
+            err,
+        )
+        return None
+
+
 def _apply_wo_a_bf16_matmul(
     o: torch.Tensor,
     wo_a: torch.Tensor,
@@ -626,6 +669,10 @@ def _apply_wo_a_bf16_matmul(
         and wo_a.is_contiguous()
     ):
         return _wo_a_bf16_bmm_token_major(o, wo_a)
+    if fast_path and _is_cuda:
+        sail_out = _sail_wo_a_bf16_bmm(o, wo_a)
+        if sail_out is not None:
+            return sail_out
     # the 16-row decode kernels also serve V4.1's target-verify rows
     if (is_decode or is_target_verify) and hip_fast_path:
         y = _hip.wo_a_fp8_grid_matmul(o, wo_a, fp8_grid, emit_fp8=emit_fp8)
