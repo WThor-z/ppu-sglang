@@ -2241,6 +2241,10 @@ class Envs:
     # Fuse the pending mHC post (including a deferred shared-expert add) with the
     # Engram gate on SAIL. Enabled by default on SAIL; set to 0 to opt out.
     SGLANG_OPT_SAIL_ENGRAM_POST_GATE = EnvBool(_default_sail)
+    # SAIL CED decoder tail: run statically selected decoder-tail layers through the
+    # non-staged MegaMoE decode protocol on global extend steps. Enabled by default
+    # on SAIL; set to 0 to opt out.
+    SGLANG_OPT_SAIL_CED_DECODER_NON_STAGED = EnvBool(_default_sail)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
