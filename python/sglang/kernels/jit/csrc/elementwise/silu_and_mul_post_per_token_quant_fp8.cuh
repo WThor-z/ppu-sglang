@@ -397,7 +397,9 @@ struct SiluMulFp8TP {
     dim3 grid(M);
 
 #if SGL_SILU_FP8_REG_PATH
-    {
+    // N == 0 has n_vec == 0: keep the generic empty-row path instead of
+    // entering a register specialization that would touch beyond the tensors.
+    if (N > 0) {
       const int n_vec = N / kElemPerThread;
       int reg_block = 0;
       int reg_iters = 0;
