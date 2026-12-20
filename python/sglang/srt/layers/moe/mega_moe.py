@@ -28,7 +28,7 @@ from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
-from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+from sglang.srt.layers.dp_attention import get_dp_global_num_tokens, require_mlp_sync
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm80 import (
     SM80_INT8_MMA_TYPE,
@@ -59,8 +59,6 @@ _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
 _is_sail = is_sail()
 
-_PREFER_STAGED_SUPPORT: dict = {}
-_CED_DECODER_NON_STAGED_LOGGED = False
 _NON_STAGED_ENV_KEYS = (
     "DG_MEGAMOE_STAGED",
     "DG_MEGAMOE_FP4_STAGED",
@@ -77,16 +75,44 @@ def _ppu_mega_moe_staged_env_enabled() -> bool:
     )
 
 
+def _mega_moe_prefer_staged_cache():
+    from sglang.srt.runtime_context import get_buffer
+
+    return get_buffer("mega_moe.prefer_staged_support", dict)
+
+
 def _mega_moe_accepts_prefer_staged(fn) -> bool:
-    name = getattr(fn, "__name__", repr(fn))
-    supported = _PREFER_STAGED_SUPPORT.get(name)
-    if supported is None:
-        try:
-            supported = "prefer_staged" in inspect.signature(fn).parameters
-        except (TypeError, ValueError):
-            supported = False
-        _PREFER_STAGED_SUPPORT[name] = supported
+    cache = _mega_moe_prefer_staged_cache()
+    try:
+        if fn in cache:
+            return cache[fn]
+    except TypeError:
+        pass
+    try:
+        supported = "prefer_staged" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        supported = False
+    try:
+        cache[fn] = supported
+    except TypeError:
+        pass
     return supported
+
+
+def _local_forward_mode_is_extend(forward_batch) -> bool:
+    mode = getattr(forward_batch, "forward_mode", None)
+    if mode is None:
+        return False
+    is_decode = getattr(mode, "is_decode", None)
+    if callable(is_decode) and is_decode():
+        return False
+    is_extend = getattr(mode, "is_extend", None)
+    if callable(is_extend):
+        return bool(is_extend())
+    is_decode_or_idle = getattr(mode, "is_decode_or_idle", None)
+    if callable(is_decode_or_idle):
+        return not bool(is_decode_or_idle())
+    return False
 
 
 def _use_ced_decoder_non_staged(moe, forward_batch) -> bool:
@@ -106,7 +132,21 @@ def _use_ced_decoder_non_staged(moe, forward_batch) -> bool:
         return False
     # is_extend_in_batch is the MLP-sync global (max over DP ranks): every rank,
     # including an idle rank on a prefill/verify step, makes the same decision.
-    if not getattr(forward_batch, "is_extend_in_batch", False):
+    # Captured prefill graphs clear that flag, so their runner scope counts as
+    # extend; without MLP sync the decision is local and may use forward_mode.
+    is_extend = bool(getattr(forward_batch, "is_extend_in_batch", False))
+    if not is_extend:
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            is_in_prefill_graph_scope,
+        )
+
+        if is_in_prefill_graph_scope():
+            mode = getattr(forward_batch, "forward_mode", None)
+            is_decode = getattr(mode, "is_decode", None)
+            is_extend = not (callable(is_decode) and is_decode())
+        elif not require_mlp_sync():
+            is_extend = _local_forward_mode_is_extend(forward_batch)
+    if not is_extend:
         return False
     if getattr(moe, "_sail_ced_decoder_tail", False):
         return True
@@ -129,11 +169,17 @@ def _use_ced_decoder_non_staged(moe, forward_batch) -> bool:
     return bool(get_exec().features.enable_decoder_swa_bounded_replay)
 
 
+def _ced_decoder_non_staged_hit_state():
+    from sglang.srt.runtime_context import get_buffer
+
+    return get_buffer("mega_moe.ced_decoder_non_staged_hit", lambda: {"logged": False})
+
+
 def _log_ced_decoder_non_staged(moe) -> None:
-    global _CED_DECODER_NON_STAGED_LOGGED
-    if _CED_DECODER_NON_STAGED_LOGGED:
+    state = _ced_decoder_non_staged_hit_state()
+    if state["logged"]:
         return
-    _CED_DECODER_NON_STAGED_LOGGED = True
+    state["logged"] = True
     _MEGA_HIT_LOGGER.warning(
         "SAIL CED Decoder prefer_staged=False hit: layer_id=%s mma=%s "
         "hit_count=1 (one-shot marker, per rank)",
@@ -143,12 +189,21 @@ def _log_ced_decoder_non_staged(moe) -> None:
 
 
 @contextmanager
-def _ppu_mega_moe_non_staged_env(groups: int, top_k: int, num_tokens: int):
+def _ppu_mega_moe_non_staged_env(
+    groups: int,
+    top_k: int,
+    num_tokens: int,
+    *,
+    num_experts: Optional[int] = None,
+    global_num_tokens: Optional[int] = None,
+):
     """Env-only override selecting the non-staged MegaMoE decode protocol.
 
     DeepGEMM's public call signature stays unchanged: staged env is disabled for
     this launch, fused decode is enabled, its average-row cap is removed, and
     the BM tile matches the non-staged rule (128 above 32 avg rows, else 64).
+    The global-token hint avoids choosing BM from an idle or skewed rank's own
+    outgoing rows when the average across all experts is available.
     """
     saved = {key: os.environ.get(key) for key in _NON_STAGED_ENV_KEYS}
     try:
@@ -157,7 +212,10 @@ def _ppu_mega_moe_non_staged_env(groups: int, top_k: int, num_tokens: int):
         os.environ["DG_MEGAMOE_FP4_DECODE"] = "1"
         os.environ["DG_MEGAMOE_FP4_DECODE_MAX_AVG_M"] = "0"
         if saved.get("DG_MEGAMOE_FP4_DECODE_BM") is None:
-            avg_m = (num_tokens * top_k / groups) if groups > 0 else 0.0
+            if global_num_tokens is not None and num_experts:
+                avg_m = global_num_tokens * top_k / num_experts
+            else:
+                avg_m = (num_tokens * top_k / groups) if groups > 0 else 0.0
             os.environ["DG_MEGAMOE_FP4_DECODE_BM"] = "128" if avg_m > 32.0 else "64"
         yield
     finally:
@@ -1019,6 +1077,8 @@ def run_mega_routed_experts(
             max(buf.num_experts // buf.group.size(), 1),
             top_k,
             num_tokens,
+            num_experts=buf.num_experts,
+            global_num_tokens=global_num_tokens,
         )
         if prefer_staged is False
         else nullcontext()
