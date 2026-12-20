@@ -1796,6 +1796,24 @@ def engram_gate(
     return out
 
 
+def _engram_wkv_fast_path_blocked(layer: nn.Module) -> bool:
+    """Whether the WKV projection must run through ``layer(...)``.
+
+    Hooks and profiler/NVTX instrumentation observe the module call; bypassing
+    it would drop forward/pre-forward hooks and GEMM ranges.
+    """
+    if (
+        getattr(layer, "_forward_hooks", None)
+        or getattr(layer, "_forward_pre_hooks", None)
+        or torch.autograd._profiler_enabled()
+        or envs.SGLANG_PROFILE_NVTX.get()
+    ):
+        return True
+    from sglang.srt.layers import linear as linear_layers
+
+    return bool(getattr(linear_layers, "SGLANG_PROFILE_NVTX", False))
+
+
 class Engram(nn.Module):
     def __init__(
         self,
@@ -1864,6 +1882,7 @@ class Engram(nn.Module):
         if (
             envs.SGLANG_OPT_DSV41_ENGRAM_BF16_DEEPGEMM.get()
             and not torch.compiler.is_compiling()
+            and not _engram_wkv_fast_path_blocked(self.wkv)
         ):
             kv = try_ppu_engram_wkv_bf16(self.wkv, wkv_input)
         if kv is None:
