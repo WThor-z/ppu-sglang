@@ -715,8 +715,10 @@ class TestMhcPrenormPPU(CustomTestCase):
                     x, fn, scale, base, ITERS, RMS_EPS, EPS, hc_mult=HC_BAD
                 )
         msg = str(ctx.exception)
-        # Survives `python -O`; both bounds keep the hi/lo fallback advice.
-        self.assertIn("hi/lo", msg)
+        # Survives `python -O`; shape failures recommend the Triton path and
+        # do not suggest the hi/lo tuple (which hits the same shape check).
+        self.assertIn("Triton", msg)
+        self.assertNotIn("hi/lo", msg)
         if self.sm89:
             self.assertIn("mix <= 32", msg)
 
@@ -1005,11 +1007,12 @@ class TestMhcPrenormPPU(CustomTestCase):
             ppu_mhc_prenorm_hooks as hooks,
         )
 
-        # 89 and greater pass; 80 (ZW810E) and non-SAIL are rejected.
+        # Only architecture major 8 with SM >= 89 passes; 80 (ZW810E),
+        # SM90/SM100 and non-SAIL are rejected.
         self.assertTrue(self._gate(True, 89))
-        self.assertTrue(self._gate(True, 90))
-        self.assertTrue(self._gate(True, 100))
         self.assertFalse(self._gate(True, 80))
+        self.assertFalse(self._gate(True, 90))
+        self.assertFalse(self._gate(True, 100))
         self.assertFalse(self._gate(False, 89))
         # The runtime weight-cache gate must reuse the same predicate.
         from sglang.kernels.ops.layernorm import mhc as kernels
@@ -1017,6 +1020,7 @@ class TestMhcPrenormPPU(CustomTestCase):
         for is_sail, device_sm, want in (
             (True, 89, True),
             (True, 80, False),
+            (True, 90, False),
             (False, 89, False),
         ):
             platform = SimpleNamespace(is_sail=is_sail, device_sm=device_sm)
@@ -1033,7 +1037,7 @@ class TestMhcPrenormPPU(CustomTestCase):
         base = torch.zeros((MIX,), dtype=torch.float32)
         # A single FP32 weight on SM80 (or non-SAIL) must not silently enter the
         # torch.empty single-call branch; it has to be rejected up front.
-        for is_sail, device_sm in ((True, 80), (False, 89)):
+        for is_sail, device_sm in ((True, 80), (True, 90), (False, 89)):
             with self.subTest(is_sail=is_sail, device_sm=device_sm):
                 platform = SimpleNamespace(is_sail=is_sail, device_sm=device_sm)
                 with patch.object(kernels, "get_platform", return_value=platform):
@@ -1041,8 +1045,9 @@ class TestMhcPrenormPPU(CustomTestCase):
                         kernels.hc_mix_stats_sinkhorn_deepgemm(
                             x, fn, scale, base, ITERS, RMS_EPS, EPS
                         )
-                # Explicit platform error (survives `python -O`); mentions only
-                # the threshold and the hi/lo tuple fallback.
+                # Explicit platform error (survives `python -O`); mentions the
+                # major-8 bound, the SM threshold and the hi/lo tuple fallback.
+                self.assertIn("major 8", str(ctx.exception))
                 self.assertIn("device_sm >= 89", str(ctx.exception))
                 self.assertIn("hi/lo", str(ctx.exception))
 
@@ -1216,7 +1221,9 @@ class TestMhcPrenormPPU(CustomTestCase):
                             forward_mode=ForwardMode.EXTEND,
                         )
                 deepgemm.assert_not_called()
-                triton.assert_called_once()
+                self.assertEqual(
+                    triton.call_count, 1 if torch.version.cuda is not None else 0
+                )
                 self.assert_triplet_close(
                     actual, self.reference(x, fn, scale, base), 5e-5
                 )
@@ -1257,7 +1264,7 @@ class TestMhcPrenormPPU(CustomTestCase):
                 hc, x.view(4096, HC, HIDDEN), forward_mode=ForwardMode.EXTEND
             )
         deepgemm.assert_not_called()
-        triton.assert_called_once()
+        self.assertEqual(triton.call_count, 1 if torch.version.cuda is not None else 0)
         # The fallback must return correct coefficients, not just skip DeepGEMM.
         self.assert_triplet_close(actual, self.reference(x, fn, scale, base), 5e-5)
 
