@@ -20,9 +20,15 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
     fake_quant_compressed_kv,
     fake_quant_fp4,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsv4.indexer_quant import use_dsv41_int8_indexer
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import (
+    _ppu_bf16_dense_linear,
+    get_bf16_gemm_backend,
+)
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
@@ -196,12 +202,20 @@ def _sail_deepgemm_bf16_linear(
     if not (
         is_sail()
         and get_platform().device_sm >= 89
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and not torch.compiler.is_compiling()
         and x.is_cuda
+        and weight.is_cuda
+        and x.device == weight.device
         and x.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
         and x.dim() == 2
         and weight.dim() == 2
         and x.shape[0] > 0
+        and weight.shape[0] > 0
+        and x.shape[1] > 0
         and x.shape[1] == weight.shape[1]
         and weight.shape[1] % 16 == 0
         and weight.shape[0] % 2 == 0
@@ -211,17 +225,7 @@ def _sail_deepgemm_bf16_linear(
         and weight.data_ptr() % 16 == 0
     ):
         return None
-    try:
-        import deep_gemm
-
-        gemm = getattr(deep_gemm, "bf16_gemm_nt", None)
-        if not callable(gemm):
-            return None
-        out = x.new_empty((x.shape[0], weight.shape[0]))
-        gemm(x, weight, out)
-        return out
-    except Exception:
-        return None
+    return _ppu_bf16_dense_linear(x, weight)
 
 
 # Decode batches up to 32 rows take the tiny GEMM for the two shapes it was measured
