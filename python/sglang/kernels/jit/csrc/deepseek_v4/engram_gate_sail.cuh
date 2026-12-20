@@ -11,6 +11,7 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstdint>
 
 // Fused FP32 Engram gate for SAIL PPU sm89+: one CTA per token. It reads each
@@ -235,10 +236,13 @@ struct EngramGateSail {
     if (tokens == 0) return;
 
     constexpr int kBlockThreads = 256;
+    constexpr std::size_t kMaxSmemBytes = 240 * 1024;
+    const auto max_dynamic_smem =
+        std::min<std::size_t>(runtime::get_max_smem_per_block(dev.unwrap().device_id), kMaxSmemBytes);
     const auto x_bytes = ((hc * dim * 2 + 15) / 16) * 16;
     const auto smem_bytes =
         static_cast<size_t>(x_bytes) + static_cast<size_t>(3 * hc * (kBlockThreads / 32) + hc) * sizeof(float);
-    RuntimeCheck(smem_bytes <= 240 * 1024, "engram gate shared memory budget exceeded");
+    RuntimeCheck(smem_bytes <= max_dynamic_smem, "engram gate shared memory budget exceeded");
     const auto params = Params{
         .x = static_cast<const bf16_t*>(x.data_ptr()),
         .kv = static_cast<const bf16_t*>(kv.data_ptr()),
@@ -255,7 +259,7 @@ struct EngramGateSail {
         .ids_i64 = static_cast<int32_t>(ids_i64),
     };
     if (smem_bytes > 48 * 1024) {
-      runtime::set_max_dynamic_smem_per_device<engram_gate_kernel<kBlockThreads>>(dev.unwrap(), smem_bytes);
+      runtime::set_max_dynamic_smem_per_device<engram_gate_kernel<kBlockThreads>>(dev.unwrap(), max_dynamic_smem);
     }
     LaunchKernel(static_cast<uint32_t>(tokens), kBlockThreads, dev.unwrap(), smem_bytes)(
         engram_gate_kernel<kBlockThreads>, params);

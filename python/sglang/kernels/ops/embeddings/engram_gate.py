@@ -160,6 +160,10 @@ def fused_engram_gate(
             and q_weight.dtype == torch.bfloat16
             and k_weight.dtype == torch.bfloat16
             and (input_ids is None or input_ids.dtype in (torch.int32, torch.int64))
+            and x.data_ptr() % 16 == 0
+            and kv.data_ptr() % 16 == 0
+            and q_weight.data_ptr() % 16 == 0
+            and k_weight.data_ptr() % 16 == 0
             and _engram_gate_sail_available(x, hc, d)
         )
         if sail_fast:
@@ -280,11 +284,22 @@ def fused_engram_post_gate(
             float(image_token_id if image_token_id is not None else 0),
         )
         return out
+    from sglang.srt.models.deepseek_v4_mhc import HcConfig
+    from sglang.srt.models.deepseek_v4_mhc import post as mhc_post
+
     y_total = y if shared is None else y + shared
-    xp = post_mix.unsqueeze(-1) * y_total.float().unsqueeze(1)
-    xp = xp + torch.einsum("tjh,tjd->thd", comb, x.float())
+    cfg = HcConfig(
+        mult=hc,
+        sinkhorn_iters=0,
+        eps=0.0,
+        rms_eps=0.0,
+        hidden=d,
+        pre_from_prev=False,
+        cp_prefill=False,
+    )
+    post_out = mhc_post(cfg, y_total, x, post_mix, comb)
     return fused_engram_gate(
-        xp.to(x.dtype),
+        post_out,
         kv,
         q_weight,
         k_weight,

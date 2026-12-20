@@ -11,6 +11,7 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstdint>
 
 // Fused mHC post (plus optional deferred shared-expert add) and FP32 Engram
@@ -330,10 +331,13 @@ struct EngramPostGateSail {
     if (tokens == 0) return;
 
     constexpr int kBlockThreads = 256;
+    constexpr std::size_t kMaxSmemBytes = 240 * 1024;
+    const auto max_dynamic_smem =
+        std::min<std::size_t>(runtime::get_max_smem_per_block(dev.unwrap().device_id), kMaxSmemBytes);
     const auto x_bytes = ((hc * dim * 2 + 15) / 16) * 16;
     const auto smem_bytes = static_cast<size_t>(x_bytes) +
                             static_cast<size_t>(3 * hc * (kBlockThreads / 32) + hc + hc + hc * hc) * sizeof(float);
-    RuntimeCheck(smem_bytes <= 240 * 1024, "engram post gate shared memory budget exceeded");
+    RuntimeCheck(smem_bytes <= max_dynamic_smem, "engram post gate shared memory budget exceeded");
     const auto params = Params{
         .x = static_cast<const bf16_t*>(x.data_ptr()),
         .y = static_cast<const bf16_t*>(y.data_ptr()),
@@ -359,42 +363,50 @@ struct EngramPostGateSail {
     switch (hc) {
       case 1:
         if (smem_bytes > 48 * 1024)
-          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 1>>(dev.unwrap(), smem_bytes);
+          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 1>>(
+              dev.unwrap(), max_dynamic_smem);
         launch(engram_post_gate_kernel<kBlockThreads, 1>);
         break;
       case 2:
         if (smem_bytes > 48 * 1024)
-          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 2>>(dev.unwrap(), smem_bytes);
+          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 2>>(
+              dev.unwrap(), max_dynamic_smem);
         launch(engram_post_gate_kernel<kBlockThreads, 2>);
         break;
       case 3:
         if (smem_bytes > 48 * 1024)
-          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 3>>(dev.unwrap(), smem_bytes);
+          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 3>>(
+              dev.unwrap(), max_dynamic_smem);
         launch(engram_post_gate_kernel<kBlockThreads, 3>);
         break;
       case 4:
         if (smem_bytes > 48 * 1024)
-          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 4>>(dev.unwrap(), smem_bytes);
+          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 4>>(
+              dev.unwrap(), max_dynamic_smem);
         launch(engram_post_gate_kernel<kBlockThreads, 4>);
         break;
       case 5:
         if (smem_bytes > 48 * 1024)
-          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 5>>(dev.unwrap(), smem_bytes);
+          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 5>>(
+              dev.unwrap(), max_dynamic_smem);
         launch(engram_post_gate_kernel<kBlockThreads, 5>);
         break;
       case 6:
         if (smem_bytes > 48 * 1024)
-          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 6>>(dev.unwrap(), smem_bytes);
+          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 6>>(
+              dev.unwrap(), max_dynamic_smem);
         launch(engram_post_gate_kernel<kBlockThreads, 6>);
         break;
       case 7:
         if (smem_bytes > 48 * 1024)
-          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 7>>(dev.unwrap(), smem_bytes);
+          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 7>>(
+              dev.unwrap(), max_dynamic_smem);
         launch(engram_post_gate_kernel<kBlockThreads, 7>);
         break;
       case 8:
         if (smem_bytes > 48 * 1024)
-          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 8>>(dev.unwrap(), smem_bytes);
+          runtime::set_max_dynamic_smem_per_device<engram_post_gate_kernel<kBlockThreads, 8>>(
+              dev.unwrap(), max_dynamic_smem);
         launch(engram_post_gate_kernel<kBlockThreads, 8>);
         break;
       default:
