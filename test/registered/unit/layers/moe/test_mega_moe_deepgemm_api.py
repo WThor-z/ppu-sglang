@@ -2172,30 +2172,96 @@ class TestCedDecoderNonStagedRouting(CustomTestCase):
                     )
                 )
 
-    def test_prefer_staged_cache_keys_by_callable(self):
-        def make(supported):
-            if supported:
+    def test_forward_routes_non_staged_without_signature_probe(self):
+        moe = SimpleNamespace(
+            layer_id=20,
+            config=SimpleNamespace(hidden_size=4),
+            experts=self._moe().experts,
+            mega_shared_l1_weights=object(),
+            alt_stream=None,
+            num_fused_shared_experts=0,
+            _sail_ced_decoder_tail=True,
+        )
+        deep_gemm = ModuleType("deep_gemm")
 
-                def fn(a, prefer_staged=None):
-                    pass
+        def fp4_fp4_mega_moe(a, b):
+            pass
 
-            else:
+        deep_gemm.fp4_fp4_mega_moe = fp4_fp4_mega_moe
+        y = torch.zeros((1, 4), dtype=torch.bfloat16)
+        state = mega_moe._ced_decoder_non_staged_hit_state()
+        old = state["logged"]
+        self.addCleanup(state.update, logged=old)
+        state["logged"] = False
+        with (
+            self._sail_env(),
+            patch.dict(sys.modules, {"deep_gemm": deep_gemm}),
+            patch.object(mega_moe, "_run_mega_routed", return_value=y) as routed,
+            patch.object(mega_moe, "_local_eplb_load_row", return_value=None),
+            patch.object(mega_moe._MEGA_HIT_LOGGER, "warning") as warning,
+        ):
+            out = mega_moe.forward_mega_moe(
+                moe,
+                torch.zeros((1, 4), dtype=torch.bfloat16),
+                self._fwd(extend=True, extend_in_batch=True),
+            )
+        self.assertIs(out, y)
+        self.assertTrue(routed.call_args.kwargs["non_staged"])
+        self.assertNotIn("prefer_staged", routed.call_args.kwargs)
+        self.assertEqual(warning.call_count, 1)
+        self.assertFalse(hasattr(mega_moe, "_mega_moe_accepts_prefer_staged"))
+        self.assertFalse(hasattr(mega_moe, "_mega_moe_prefer_staged_cache"))
 
-                def fn(a):
-                    pass
+    def test_non_staged_env_uses_pure_env_protocol(self):
+        saved_env = {
+            key: os.environ.get(key)
+            for key in (
+                "DG_MEGAMOE_STAGED",
+                "DG_MEGAMOE_FP4_STAGED",
+                "DG_MEGAMOE_FP4_DECODE",
+                "DG_MEGAMOE_FP4_DECODE_MAX_AVG_M",
+                "DG_MEGAMOE_FP4_PREFER_STAGED",
+                "DG_MEGAMOE_FP4_DECODE_BM",
+            )
+        }
+        with patch.dict(os.environ, {}, clear=False):
+            for key in saved_env:
+                os.environ.pop(key, None)
+            os.environ["DG_MEGAMOE_STAGED"] = "1"
+            os.environ["DG_MEGAMOE_FP4_STAGED"] = "1"
+            os.environ["DG_MEGAMOE_FP4_DECODE"] = "0"
+            os.environ["DG_MEGAMOE_FP4_DECODE_MAX_AVG_M"] = "12"
+            with mega_moe._ppu_mega_moe_non_staged_env(
+                groups=1,
+                top_k=4,
+                num_tokens=0,
+                num_experts=8,
+                global_num_tokens=128,
+            ):
+                self.assertEqual(os.environ["DG_MEGAMOE_FP4_PREFER_STAGED"], "0")
+                self.assertEqual(os.environ["DG_MEGAMOE_FP4_DECODE_BM"], "128")
+                # Older DeepGEMM builds ignore the new variable and key off staged.
+                self.assertEqual(os.environ["DG_MEGAMOE_FP4_STAGED"], "1")
+                self.assertEqual(os.environ["DG_MEGAMOE_STAGED"], "1")
+                self.assertEqual(os.environ["DG_MEGAMOE_FP4_DECODE"], "0")
+                self.assertEqual(os.environ["DG_MEGAMOE_FP4_DECODE_MAX_AVG_M"], "12")
+            self.assertNotIn("DG_MEGAMOE_FP4_PREFER_STAGED", os.environ)
+            self.assertNotIn("DG_MEGAMOE_FP4_DECODE_BM", os.environ)
+            self.assertEqual(os.environ["DG_MEGAMOE_FP4_STAGED"], "1")
 
-            return fn
-
-        unsupported = make(False)
-        supported = make(True)
-        self.assertEqual(unsupported.__name__, supported.__name__)
-        cache = mega_moe._mega_moe_prefer_staged_cache()
-        cache.pop(unsupported, None)
-        cache.pop(supported, None)
-        self.assertTrue(mega_moe._mega_moe_accepts_prefer_staged(supported))
-        self.assertFalse(mega_moe._mega_moe_accepts_prefer_staged(unsupported))
-        self.assertIs(cache[supported], True)
-        self.assertIs(cache[unsupported], False)
+            os.environ["DG_MEGAMOE_FP4_PREFER_STAGED"] = "1"
+            os.environ["DG_MEGAMOE_FP4_DECODE_BM"] = "256"
+            with mega_moe._ppu_mega_moe_non_staged_env(
+                groups=1,
+                top_k=4,
+                num_tokens=0,
+                num_experts=8,
+                global_num_tokens=128,
+            ):
+                self.assertEqual(os.environ["DG_MEGAMOE_FP4_PREFER_STAGED"], "0")
+                self.assertEqual(os.environ["DG_MEGAMOE_FP4_DECODE_BM"], "256")
+            self.assertEqual(os.environ["DG_MEGAMOE_FP4_PREFER_STAGED"], "1")
+            self.assertEqual(os.environ["DG_MEGAMOE_FP4_DECODE_BM"], "256")
 
     def test_non_staged_bm_uses_global_average_when_available(self):
         keys = mega_moe._NON_STAGED_ENV_KEYS
@@ -2211,7 +2277,7 @@ class TestCedDecoderNonStagedRouting(CustomTestCase):
                 global_num_tokens=128,
             ):
                 self.assertEqual(os.environ["DG_MEGAMOE_FP4_DECODE_BM"], "128")
-                self.assertNotIn("DG_MEGAMOE_FP4_STAGED", os.environ)
+                self.assertEqual(os.environ["DG_MEGAMOE_FP4_STAGED"], "1")
             self.assertEqual(os.environ["DG_MEGAMOE_FP4_STAGED"], "1")
             self.assertNotIn("DG_MEGAMOE_FP4_DECODE_BM", os.environ)
             with mega_moe._ppu_mega_moe_non_staged_env(
@@ -2226,6 +2292,80 @@ class TestCedDecoderNonStagedRouting(CustomTestCase):
                 self.assertEqual(os.environ["DG_MEGAMOE_FP4_DECODE_BM"], "128")
             with mega_moe._ppu_mega_moe_non_staged_env(groups=1, top_k=4, num_tokens=8):
                 self.assertEqual(os.environ["DG_MEGAMOE_FP4_DECODE_BM"], "64")
+
+    def test_non_staged_env_reaches_kernel_without_prefer_staged_argument(self):
+        captured = {}
+
+        def fp4_fp4_mega_moe(y, l1, l2, buf, **kwargs):
+            captured["env"] = (
+                os.environ.get("DG_MEGAMOE_FP4_PREFER_STAGED"),
+                os.environ.get("DG_MEGAMOE_FP4_DECODE_BM"),
+                os.environ.get("DG_MEGAMOE_FP4_STAGED"),
+            )
+            captured["kwargs"] = kwargs
+
+        deep_gemm = ModuleType("deep_gemm")
+        deep_gemm.mega_moe_pre_dispatch = MagicMock()
+        deep_gemm.fp4_fp4_mega_moe = fp4_fp4_mega_moe
+        buffer = SimpleNamespace(
+            x=object(),
+            x_sf=object(),
+            topk_idx=object(),
+            topk_weights=object(),
+            num_experts=8,
+            group=SimpleNamespace(size=lambda: 1),
+        )
+        experts = SimpleNamespace(
+            num_experts=8,
+            mega_l1_weights=object(),
+            mega_l2_weights=object(),
+            _mega_moe_nvfp4=False,
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            for key in mega_moe._NON_STAGED_ENV_KEYS:
+                os.environ.pop(key, None)
+            os.environ["DG_MEGAMOE_FP4_STAGED"] = "1"
+            with (
+                patch.dict(sys.modules, {"deep_gemm": deep_gemm}),
+                patch.object(mega_moe, "_is_sail", True),
+                patch.object(mega_moe, "_device_sm", 89),
+                patch.object(mega_moe, "_mega_moe_mma_type", return_value="mxf4xmxf4"),
+                patch.object(
+                    mega_moe, "_get_mega_moe_symm_buffer", return_value=buffer
+                ),
+                patch.object(
+                    mega_moe,
+                    "_configure_mega_moe_deep_gemm_num_sms",
+                    return_value=nullcontext(),
+                ),
+                patch.object(
+                    mega_moe, "_mega_moe_global_tokens_hint", return_value=128
+                ),
+                patch.object(mega_moe, "check_mega_moe_shapes"),
+                patch(
+                    "sglang.srt.runtime_context.get_parallel",
+                    return_value=SimpleNamespace(
+                        moe_ep_group=SimpleNamespace(device_group=object())
+                    ),
+                ),
+            ):
+                out = mega_moe.run_mega_routed_experts(
+                    experts,
+                    torch.zeros((1, 4), dtype=torch.bfloat16),
+                    torch.tensor([[0, 1, 2, 3]]),
+                    torch.tensor([[0.25, 0.25, 0.25, 0.25]]),
+                    hidden_size=4,
+                    intermediate_size=8,
+                    top_k=4,
+                    num_tokens=1,
+                    non_staged=True,
+                )
+            self.assertEqual(out.shape, (1, 4))
+            self.assertEqual(captured["env"], ("0", "128", "1"))
+            self.assertNotIn("prefer_staged", captured["kwargs"])
+            self.assertNotIn("DG_MEGAMOE_FP4_PREFER_STAGED", os.environ)
+            self.assertNotIn("DG_MEGAMOE_FP4_DECODE_BM", os.environ)
+            self.assertEqual(os.environ["DG_MEGAMOE_FP4_STAGED"], "1")
 
     def test_ced_log_marker_is_runtime_buffer_state(self):
         state = mega_moe._ced_decoder_non_staged_hit_state()

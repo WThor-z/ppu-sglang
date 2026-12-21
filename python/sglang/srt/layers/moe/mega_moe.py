@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import functools
-import inspect
 import logging
 import os
 from contextlib import contextmanager, nullcontext
@@ -60,10 +59,7 @@ _is_hip = is_hip()
 _is_sail = is_sail()
 
 _NON_STAGED_ENV_KEYS = (
-    "DG_MEGAMOE_STAGED",
-    "DG_MEGAMOE_FP4_STAGED",
-    "DG_MEGAMOE_FP4_DECODE",
-    "DG_MEGAMOE_FP4_DECODE_MAX_AVG_M",
+    "DG_MEGAMOE_FP4_PREFER_STAGED",
     "DG_MEGAMOE_FP4_DECODE_BM",
 )
 
@@ -73,30 +69,6 @@ def _ppu_mega_moe_staged_env_enabled() -> bool:
         os.environ.get("DG_MEGAMOE_STAGED") == "1"
         or os.environ.get("DG_MEGAMOE_FP4_STAGED") == "1"
     )
-
-
-def _mega_moe_prefer_staged_cache():
-    from sglang.srt.runtime_context import get_buffer
-
-    return get_buffer("mega_moe.prefer_staged_support", dict)
-
-
-def _mega_moe_accepts_prefer_staged(fn) -> bool:
-    cache = _mega_moe_prefer_staged_cache()
-    try:
-        if fn in cache:
-            return cache[fn]
-    except TypeError:
-        pass
-    try:
-        supported = "prefer_staged" in inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        supported = False
-    try:
-        cache[fn] = supported
-    except TypeError:
-        pass
-    return supported
 
 
 def _local_forward_mode_is_extend(forward_batch) -> bool:
@@ -181,7 +153,7 @@ def _log_ced_decoder_non_staged(moe) -> None:
         return
     state["logged"] = True
     _MEGA_HIT_LOGGER.warning(
-        "SAIL CED Decoder prefer_staged=False hit: layer_id=%s mma=%s "
+        "SAIL CED Decoder non-staged env hit: layer_id=%s mma=%s "
         "hit_count=1 (one-shot marker, per rank)",
         getattr(moe, "layer_id", "?"),
         _mega_moe_mma_type(moe.experts),
@@ -199,18 +171,17 @@ def _ppu_mega_moe_non_staged_env(
 ):
     """Env-only override selecting the non-staged MegaMoE decode protocol.
 
-    DeepGEMM's public call signature stays unchanged: staged env is disabled for
-    this launch, fused decode is enabled, its average-row cap is removed, and
-    the BM tile matches the non-staged rule (128 above 32 avg rows, else 64).
-    The global-token hint avoids choosing BM from an idle or skewed rank's own
+    DeepGEMM's public call signature stays unchanged: the launch sets
+    ``DG_MEGAMOE_FP4_PREFER_STAGED=0`` so newer DeepGEMM builds use the
+    non-staged fused path while older builds ignore the unknown variable and
+    stay on their staged default. The BM tile follows the non-staged rule (128
+    above 32 avg rows, else 64) unless the caller already pinned it. The
+    global-token hint avoids choosing BM from an idle or skewed rank's own
     outgoing rows when the average across all experts is available.
     """
     saved = {key: os.environ.get(key) for key in _NON_STAGED_ENV_KEYS}
     try:
-        os.environ.pop("DG_MEGAMOE_STAGED", None)
-        os.environ.pop("DG_MEGAMOE_FP4_STAGED", None)
-        os.environ["DG_MEGAMOE_FP4_DECODE"] = "1"
-        os.environ["DG_MEGAMOE_FP4_DECODE_MAX_AVG_M"] = "0"
+        os.environ["DG_MEGAMOE_FP4_PREFER_STAGED"] = "0"
         if saved.get("DG_MEGAMOE_FP4_DECODE_BM") is None:
             if global_num_tokens is not None and num_experts:
                 avg_m = global_num_tokens * top_k / num_experts
@@ -522,14 +493,9 @@ def forward_mega_moe(
         )
 
     num_tokens = hidden_states.shape[0]
-    prefer_staged = None
-    if _use_ced_decoder_non_staged(moe, forward_batch):
-        import deep_gemm
-
-        kernel = getattr(deep_gemm, "fp4_fp4_mega_moe", None)
-        if kernel is not None and _mega_moe_accepts_prefer_staged(kernel):
-            prefer_staged = False
-            _log_ced_decoder_non_staged(moe)
+    non_staged = _use_ced_decoder_non_staged(moe, forward_batch)
+    if non_staged:
+        _log_ced_decoder_non_staged(moe)
     fused_shared = moe.mega_shared_l1_weights is not None
     fork_mega_moe = (
         moe.alt_stream is not None
@@ -565,7 +531,7 @@ def forward_mega_moe(
             input_ids_global,
             num_tokens,
             eplb_load_row=eplb_load_row,
-            prefer_staged=prefer_staged,
+            non_staged=non_staged,
         )
 
     if fork_mega_moe:
@@ -729,7 +695,7 @@ def _run_mega_routed(
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
     eplb_load_row: Optional[torch.Tensor] = None,
-    prefer_staged: Optional[bool] = None,
+    non_staged: bool = False,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
     buf = _mega_moe_buffer(moe)
@@ -817,7 +783,7 @@ def _run_mega_routed(
         routing_in_buffer=routing is not None and routing.in_buffer,
         buf=buf,
         eplb_load_row=eplb_load_row,
-        prefer_staged=prefer_staged,
+        non_staged=non_staged,
     )
 
 
@@ -863,7 +829,7 @@ def run_mega_routed_experts(
     routing_in_buffer: bool = False,
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
-    prefer_staged: Optional[bool] = None,
+    non_staged: bool = False,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
@@ -1080,7 +1046,7 @@ def run_mega_routed_experts(
             num_experts=buf.num_experts,
             global_num_tokens=global_num_tokens,
         )
-        if prefer_staged is False
+        if non_staged
         else nullcontext()
     )
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm), non_staged_ctx:
